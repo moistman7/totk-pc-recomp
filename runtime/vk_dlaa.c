@@ -2320,6 +2320,8 @@ static const uint64_t FXAA_FS[] = {0xf450003ebeb3dc52ull, 0x0a12f4bc2a9a4fbeull,
 // Chunks of one submission look shaders up side by side: an entry's hash is stored before its shader, and entries are
 // added under the lock.
 static uint64_t spirv_hash(const GfxShader *s) {
+    uint64_t guest = gfx_shader_guest_spirv_hash(s);   // the translator's SPIR-V, before an AO edit changed it
+    if (guest) return guest;
     static struct { const GfxShader *s; uint64_t h; } tab[8192];
     static PlatMutex lk = PLAT_MUTEX_INIT;
     uintptr_t k = ((uintptr_t)s >> 4) * 0x9E3779B97F4A7C15ull;

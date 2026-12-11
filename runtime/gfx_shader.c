@@ -83,6 +83,7 @@ struct GfxShader {
     uint64_t reflection_size;
     // Reflection (reflect(), once per shader before it enters the cache)
     int stage;                                             // GFX_STAGE_*
+    uint64_t guest_spirv_hash;                             // FS: FNV-1a of the translated SPIR-V before in-memory edits
     int captures_position;
     int discards_fragments;
     GfxShaderRes *res[GFX_RES_KINDS];
@@ -611,7 +612,13 @@ static GfxShader *disk_load_from(const uint8_t key[32], const uint8_t *iid, int 
     s->reflection = (char *)res;
     s->reflection_size = res_size;
     reflect(s);
-    if (s->stage == GFX_STAGE_FS) {
+    if (s->stage == GFX_STAGE_FS) {   // the in-memory copy; the cache keeps its own
+        // Draw classification (vk_dlaa.c FXAA_FS, the scaling draw DLSS replaces) knows shaders by the translator's
+        // SPIR-V. The fingerprint is taken before the AO patch changes the instructions, so an edit cannot hide a
+        // shader DLSS replaces (that stretched the scene's top-left share over the screen).
+        uint64_t hash = 0xcbf29ce484222325ull;
+        for (uint64_t i = 0; i < spv_size; i++) hash = (hash ^ spv[i]) * 0x100000001b3ull;
+        s->guest_spirv_hash = hash;
         vk_ao_patch_shader(&s->spirv, &s->words);
     } else if (s->stage == GFX_STAGE_VS) {
         s->captures_position = vk_rtao_patch_capture_shader(&s->spirv, &s->words);
@@ -1760,6 +1767,7 @@ const uint32_t *gfx_shader_spirv(const GfxShader *s, uint64_t *words) {
 }
 
 const GfxShader *gfx_shader_hdr_variant(const GfxShader *s) { return s ? s->hdr : NULL; }
+uint64_t gfx_shader_guest_spirv_hash(const GfxShader *s) { return s ? s->guest_spirv_hash : 0; }
 
 int gfx_shader_stage(const GfxShader *s) { return s->stage; }
 

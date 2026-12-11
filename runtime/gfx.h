@@ -100,6 +100,7 @@ void vk_ao_patch_shader(uint32_t **spirv, uint64_t *words);
 int vk_rtao_patch_capture_shader(uint32_t **spirv, uint64_t *words);
 int gfx_shader_captures_position(const GfxShader *s);
 int gfx_shader_discards_fragments(const GfxShader *s);
+uint64_t gfx_shader_guest_spirv_hash(const GfxShader *s);   // FS: the translated SPIR-V's FNV-1a before in-memory edits, else 0
 uint64_t gfx_shader_failures(void);                         // failed translations; feeds GfxStats.shader_failures
 // Reflection: parsed once per shader from the translator's .res.json and the SPIR-V before it enters the cache.
 enum { GFX_RES_UBO, GFX_RES_SSBO, GFX_RES_TEX, GFX_RES_IMG, GFX_RES_KINDS };
