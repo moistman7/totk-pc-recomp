@@ -18,6 +18,7 @@
 #include <string.h>
 
 #include "cfg.h"
+#include "vk_dlssg.h"
 #include "flight.h"
 #include "fs.h"
 #include "gfx.h"
@@ -105,7 +106,7 @@ void gfx_window_closed(void) {
         plat_setenv("TOTK_REEXEC", NULL);   // the new process counts its own address-space retries (memory.c)
         if (!plat_restart()) rt_log("gfx: the restart could not start the game again");
     }
-    plat_exit(0);
+    plat_exit(0);   // with frame_gen = dlssg its hook ends the process without unloading Streamline (vk_dlssg_exit)
 }
 
 void gfx_window_request_restart(void) {
@@ -429,13 +430,23 @@ void vk_reflex_present_frame(uint64_t id) {
     // g_blit_pid feeds flip_locked's VkPresentIdKHR (Reflex) and latency_note (TOTK_TRACE=perf); with neither, the
     // present skips the lock
     VkCtx *c = vk_ctx();
-    if (!vk_has_reflex() && !(c && c->has_amd_antilag) && !(rt_trace & RT_TRACE_PERF)) return;
+    if (!vk_has_reflex() && !(c && c->has_amd_antilag) && !(rt_trace & RT_TRACE_PERF) && !vk_dlssg_available()) return;
     plat_rmutex_lock(&g_pl);
     g_blit_pid = id;
     plat_rmutex_unlock(&g_pl);
 }
 
 void vk_reflex_marker(int marker, uint64_t pid) {
+    if (vk_dlssg_available()) {   // Streamline's PCL markers (DLSS-G)
+        // Streamline sets them with vkSetLatencyMarkerNV on the swapchain, which Vulkan wants externally synchronised
+        // with the acquire and the present (they run under g_pl on the present thread), as for the port's own markers
+        // below. The Reflex sleep stays outside the lock: Streamline's slReflexSleep also waits for the frame's start
+        // inside the call, and holding g_pl through that wait would stall the presents it waits for.
+        plat_rmutex_lock(&g_pl);
+        vk_dlssg_marker(marker, pid);
+        plat_rmutex_unlock(&g_pl);
+        return;
+    }
     VkCtx *c = vk_ctx();
     if (!c || !c->has_nv_reflex || !g_reflex_marker || g_reflex_mode <= 0 || !g_sc || !pid) return;
     plat_rmutex_lock(&g_pl);
@@ -451,6 +462,14 @@ void vk_reflex_marker(int marker, uint64_t pid) {
 }
 
 void vk_reflex_sleep(void) {
+    if (vk_dlssg_available()) {   // Streamline's Reflex sleep, for the frame about to begin (vk_reflex_frame_begin)
+        // slReflexSleep calls vkLatencySleepNV on the swapchain and waits for its semaphore before it returns. Keep
+        // both parts under the swapchain lock so acquire and present cannot use the swapchain at the same time.
+        plat_rmutex_lock(&g_pl);
+        vk_dlssg_sleep(__atomic_load_n(&g_reflex_frame_next, __ATOMIC_RELAXED) + 1);
+        plat_rmutex_unlock(&g_pl);
+        return;
+    }
     VkCtx *c = vk_ctx();
     if (!c || !c->has_nv_reflex || !g_reflex_sleep || !g_reflex_sem || g_reflex_mode <= 0 || !g_sc) return;
     uint64_t val = __atomic_add_fetch(&g_reflex_val, 1, __ATOMIC_RELAXED);
@@ -560,22 +579,28 @@ static void flip_one(void) {
         vk_reflex_marker(4, pid);   // VK_LATENCY_MARKER_PRESENT_START_NV
     }
     if (!generated) vk_antilag_present(frame_pid);
+    int sl = vk_dlssg_available() && !generated && frame_pid;   // DLSS-G: Streamline's present carries the frame's markers
+    if (sl) vk_dlssg_before_present(g_sc_ext.width, g_sc_ext.height, g_sc_fmt), vk_dlssg_marker(4, frame_pid);
     VkPresentInfoKHR pi = {.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
                            .pNext = with_id ? &pid_info : NULL,
                            .waitSemaphoreCount = 1,
                            .pWaitSemaphores = &g_render_done[idx], .swapchainCount = 1, .pSwapchains = &g_sc,
                            .pImageIndices = &idx};
     vk_queue_lock();
-    VkResult r = vkQueuePresentKHR(c->gfx_queue, &pi);
+    VkResult r = vk_sl.QueuePresentKHR(c->gfx_queue, &pi);
     vk_queue_unlock();
     if (with_id) vk_reflex_marker(5, pid);   // VK_LATENCY_MARKER_PRESENT_END_NV
+    if (sl) vk_dlssg_marker(5, frame_pid);
     if (c && !generated) latency_note(c, pid ? pid : frame_pid);
     vk_device_fault_report(r);
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) plat_xchg32(&g_dirty, 1);
     __atomic_add_fetch(&g_shown, 1, __ATOMIC_RELAXED);
 }
 
-uint64_t gfx_presents_shown(void) { return (uint64_t)__atomic_load_n(&g_shown, __ATOMIC_RELAXED); }
+// DLSS-G presents its own pictures inside Streamline's present: they are added to the port's presents
+uint64_t gfx_presents_shown(void) {
+    return (uint64_t)__atomic_load_n(&g_shown, __ATOMIC_RELAXED) + vk_dlssg_extra_presented();
+}
 
 // Every blit left waiting goes out, in order (g_pl held): before a swapchain rebuild and before the next blit (but the
 // pair's second); the device release drops them.
@@ -603,7 +628,7 @@ static void destroy_swapchain_locked(VkCtx *c) {
         g_sc_img[i] = VK_NULL_HANDLE;
     }
     g_sc_n = 0;
-    if (g_sc) vkDestroySwapchainKHR(c->device, g_sc, NULL);
+    if (g_sc) vk_sl.DestroySwapchainKHR(c->device, g_sc, NULL);   // Streamline's, as it created it (frame_gen = dlssg)
     g_sc = VK_NULL_HANDLE;
     __atomic_store_n(&g_present_got, "", __ATOMIC_RELEASE);
 }
@@ -651,7 +676,7 @@ static int build_swapchain(void) {
     if (count > 8) count = 8;
 
     vk_queue_lock();
-    vkDeviceWaitIdle(c->device);
+    vk_sl.DeviceWaitIdle(c->device);
     VkSwapchainKHR old = g_sc;
     VkSwapchainLatencyCreateInfoNV sci = {
         .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_LATENCY_CREATE_INFO_NV,
@@ -668,7 +693,7 @@ static int build_swapchain(void) {
         .compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR, .presentMode = pick_present_mode(c->phys), .clipped = VK_TRUE,
         .oldSwapchain = old};
     VkSwapchainKHR replacement = VK_NULL_HANDLE;
-    VkResult r = vkCreateSwapchainKHR(c->device, &ci, NULL, &replacement);
+    VkResult r = vk_sl.CreateSwapchainKHR(c->device, &ci, NULL, &replacement);
     if (r != VK_SUCCESS) {
         rt_log("gfx: vkCreateSwapchainKHR failed (%d)", (int)r);
         // old was retired by this call. Drop it and retry with oldSwapchain = NULL at the next present, rather
@@ -693,8 +718,13 @@ static int build_swapchain(void) {
     vk_hdr_set_active(hdr);
     if (hdr == VK_HDR_HDR10) vk_hdr_metadata(g_sc, 1);
     g_sc_ext = ext;
-    g_sc_n = MAX_IMAGES;
-    vkGetSwapchainImagesKHR(c->device, g_sc, &g_sc_n, g_sc_img);
+    // the count first, then the images: Streamline's swapchain (frame_gen = dlssg) fills only the images it has
+    g_sc_n = 0;
+    vk_sl.GetSwapchainImagesKHR(c->device, g_sc, &g_sc_n, NULL);
+    if (g_sc_n > MAX_IMAGES) g_sc_n = MAX_IMAGES;
+    memset(g_sc_img, 0, sizeof g_sc_img);
+    vk_sl.GetSwapchainImagesKHR(c->device, g_sc, &g_sc_n, g_sc_img);
+    while (g_sc_n && !g_sc_img[g_sc_n - 1]) g_sc_n--;
     VkSemaphoreCreateInfo semi = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
     for (uint32_t i = 0; i < g_sc_n; i++) {
         vkCreateSemaphore(c->device, &semi, NULL, &g_render_done[i]);
@@ -960,6 +990,60 @@ static void draw_overlay(VkCommandBuffer cb, VkImageView view, VkAttachmentLoadO
     vkCmdEndRendering(cb);
 }
 
+// DLSS frame generation's HUD-less picture for the frame this blit shows (g_blit_pid): the copy the replay took before
+// the HUD's first draw (vk_dlssg.h), made into a twin of the back buffer by the same steps present_image makes the back
+// buffer from the game's picture (black bars, HDR10 encode or colour adjustment, FSR or the blit; not the menu overlay,
+// which is UI), recorded first in cb and tagged for the frame. The vk_hdr/vk_color/vk_fsr calls take slots FRAMES * 2
+// on, apart from present_image's own (their source views are per slot); the intermediates they share are written
+// again by present_image's calls after this blit read them, which their barriers order (from every stage, UNDEFINED).
+// A frame without a copy gets a null tag.
+static void dlssg_hudless(VkCommandBuffer cb, unsigned slot, VkFormat fmt, int w, int h, const int rect[4],
+                          const int to[4]) {
+    uint64_t id = g_blit_pid;
+    VkImage src = VK_NULL_HANDLE, bb = VK_NULL_HANDLE;
+    VkFormat source_format = fmt;
+    if (vk_dlssg_hudless_source(cb, id, fmt, (uint32_t)w, (uint32_t)h, &src, &source_format))
+        bb = vk_dlssg_hudless_target(cb, g_sc_ext.width, g_sc_ext.height, g_sc_fmt);
+    if (!bb) {
+        vk_dlssg_hudless_tag(cb, id, VK_NULL_HANDLE);
+        vk_dlssg_ui_alpha_tag(cb, id, w, h, rect, to, g_sc_ext.width, g_sc_ext.height, 0);
+        return;
+    }
+    int cw = rect[2], ch = rect[3];
+    unsigned hs = slot + FRAMES * 2;
+    if (to[2] != (int)g_sc_ext.width || to[3] != (int)g_sc_ext.height) {
+        VkClearColorValue black = {.float32 = {0, 0, 0, 1}};
+        VkImageSubresourceRange all = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vkCmdClearColorImage(cb, bb, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &all);
+        sync_barrier(cb, bb, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                     VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                     VK_ACCESS_2_TRANSFER_WRITE_BIT);
+    }
+    // The same steps present_image takes: linear presentation where it runs, else the encode or colour adjustment, then
+    // FSR or the blit, so the generated frames match the picture around them.
+    int encode_sdr = !g_sc_hdr && fmt == VK_FORMAT_R16G16B16A16_SFLOAT && vk_hdr_wanted();
+    int scaled = 0;
+    VkImage linear = (g_sc_hdr && vk_hdr_linear_enabled()) || encode_sdr
+        ? vk_hdr_present_linear(cb, hs, src, source_format, w, h, rect, (int)g_sc_ext.width, (int)g_sc_ext.height, to, g_sc_hdr,
+                                g_sc_fmt, 0, &scaled)
+        : VK_NULL_HANDLE;
+    if (linear) {
+        const int whole[4] = {0, 0, (int)g_sc_ext.width, (int)g_sc_ext.height};
+        present_blit(cb, linear, bb, whole, whole, 1, 0);
+    } else {
+        VkImage graded = g_sc_hdr ? vk_hdr_encode(cb, hs, src, source_format, rect) : vk_color_record(cb, hs, src, source_format, rect);
+        const int grect[4] = {0, 0, cw, ch};
+        VkImage psrc = graded ? graded : src;
+        VkFormat pfmt = graded ? VK_FORMAT_R16G16B16A16_SFLOAT : source_format;
+        const int *prect = graded ? grect : rect;
+        int hdr_output = graded ? g_sc_hdr : VK_HDR_SDR;
+        if (!vk_fsr_record(cb, hs, psrc, pfmt, graded ? cw : w, graded ? ch : h, prect, bb, to, hdr_output))
+            present_blit(cb, psrc, bb, prect, to, 1, hdr_output == VK_HDR_HDR10);
+    }
+    vk_dlssg_hudless_tag(cb, id, bb);
+    vk_dlssg_ui_alpha_tag(cb, id, w, h, rect, to, g_sc_ext.width, g_sc_ext.height, 1);
+}
+
 // pair: 0 a present of its own; 1 frame generation's generated picture, the first of a pair; 2 the game's frame after
 // it, which leaves the first blit's present waiting in front of its own and draws the menu as that blit laid it out.
 // Returns 1 when the blit was submitted.
@@ -988,11 +1072,11 @@ static int present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w,
     }
     __atomic_store_n(&g_src[slot].busy, 0, __ATOMIC_RELEASE);
     uint32_t idx = 0;
-    VkResult r = vkAcquireNextImageKHR(c->device, g_sc, 1000000000ull, g_acquire[slot], VK_NULL_HANDLE, &idx);
+    VkResult r = vk_sl.AcquireNextImageKHR(c->device, g_sc, 1000000000ull, g_acquire[slot], VK_NULL_HANDLE, &idx);
     if (r == VK_ERROR_OUT_OF_DATE_KHR) {
         plat_xchg32(&g_dirty, 1);
         if (!create_swapchain()) goto out;
-        r = vkAcquireNextImageKHR(c->device, g_sc, 1000000000ull, g_acquire[slot], VK_NULL_HANDLE, &idx);
+        r = vk_sl.AcquireNextImageKHR(c->device, g_sc, 1000000000ull, g_acquire[slot], VK_NULL_HANDLE, &idx);
     }
     vk_device_fault_report(r);
     if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) goto out;     // lost, not ready: skip the frame
@@ -1059,6 +1143,7 @@ static int present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w,
         for (int i = 0; i < 4; i++) g_pic[i] = (float)to[i] / (float)(i & 1 ? g_sc_ext.height : g_sc_ext.width);
         __atomic_store_n(&g_pic_ok, 1, __ATOMIC_RELEASE);
     }
+    if (pair == 0 && general && vk_dlssg_available()) dlssg_hudless(cb, slot, fmt, w, h, rect, to);
     VkImageView menu_view = overlay && g_sc_hdr ? vk_hdr_ui_target(cb, g_sc_ext.width, g_sc_ext.height) : VK_NULL_HANDLE;
     if (overlay && g_sc_hdr && !menu_view) overlay = 0;
     if (menu_view) draw_overlay(cb, menu_view, VK_ATTACHMENT_LOAD_OP_CLEAR);
@@ -1241,7 +1326,7 @@ void gfx_window_release_vk(void) {
     plat_rmutex_lock(&g_pl);
     if (c && g_started) {
         vk_queue_lock();
-        vkDeviceWaitIdle(c->device);
+        vk_sl.DeviceWaitIdle(c->device);
         vk_queue_unlock();
         g_flip_n = 0;   // their blits are done (device idle); the swapchain goes away unpresented
         menu_vk_release();
@@ -1265,8 +1350,8 @@ void gfx_window_release_vk(void) {
             g_sc_view[i] = VK_NULL_HANDLE;
         }
         if (g_pool) vkDestroyCommandPool(c->device, g_pool, NULL);
-        if (g_sc) vkDestroySwapchainKHR(c->device, g_sc, NULL);
-        if (g_surface) vkDestroySurfaceKHR(c->instance, g_surface, NULL);
+        if (g_sc) vk_sl.DestroySwapchainKHR(c->device, g_sc, NULL);
+        if (g_surface) vk_sl.DestroySurfaceKHR(c->instance, g_surface, NULL);
         g_sc = VK_NULL_HANDLE; g_surface = VK_NULL_HANDLE; g_pool = VK_NULL_HANDLE; g_sc_n = 0;
         g_sc_hdr = VK_HDR_SDR;
         vk_hdr_set_active(VK_HDR_SDR);

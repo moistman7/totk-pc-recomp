@@ -227,6 +227,7 @@ typedef struct VkExec {
     const uint32_t *wpos;                // the positions of the draws and dispatches among those ops (vk_exec_draw_writes)
     uint32_t wpos_i, wpos_end;           // the next of them, and the end of the chunk's
     uint32_t pos;                        // ops of the submission up to and with it (the scan's too)
+    VkImageView hud_alpha;               // additional color attachment of the current HUD pass
 } VkExec;
 
 VkAoSettings vk_ao_snapshot(void);
