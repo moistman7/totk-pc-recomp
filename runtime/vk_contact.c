@@ -45,8 +45,9 @@
 
 static const char *const ao_names[] = {"SSAO", "HBAO+", "XeGTAO", "RTAO"};
 static const char *const ao_qualities[] = {"low", "medium", "high", "ultra"};
-#define AO_PIPE_VARIANTS 6
-#define CONTACT_PIPE 5
+#define AO_PIPE_VARIANTS 7
+#define CONTACT_PIPE 5        // contact shadows into an R11G11B10F scene colour
+#define CONTACT_PIPE_FP16 6   // and into an RGBA16F one (HDR scene precision)
 
 static struct {
     int read, tried, ok, strength, debug, logged;
@@ -337,13 +338,15 @@ static int init(VkCtx *c) {
 // On the builder thread: one variant, published through pipeline_ready (and ready_gen, which ends vk_ao_snapshot's
 // cached settings so the next frame switches over).
 static void build_pipeline(VkCtx *c, unsigned variant) {
-    int xegtao = variant > 0 && variant < CONTACT_PIPE;
+    int xegtao = variant > 0 && variant < CONTACT_PIPE, contact = variant >= CONTACT_PIPE;
     uint32_t preset = xegtao ? variant - 1 : 0;
     unsigned bit = 1u << variant;
     uint64_t start = plat_now_ns();
     VkShaderModuleCreateInfo mi = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
-        .codeSize = xegtao ? sizeof contact_shadow_xegtao_spv : variant == CONTACT_PIPE ? sizeof contact_shadow_spv : sizeof contact_shadow_hbao_spv,
-        .pCode = xegtao ? contact_shadow_xegtao_spv : variant == CONTACT_PIPE ? contact_shadow_spv : contact_shadow_hbao_spv};
+        .codeSize = xegtao ? sizeof contact_shadow_xegtao_spv : variant == CONTACT_PIPE ? sizeof contact_shadow_spv
+                  : variant == CONTACT_PIPE_FP16 ? sizeof contact_shadow_fp16_spv : sizeof contact_shadow_hbao_spv,
+        .pCode = xegtao ? contact_shadow_xegtao_spv : variant == CONTACT_PIPE ? contact_shadow_spv
+               : variant == CONTACT_PIPE_FP16 ? contact_shadow_fp16_spv : contact_shadow_hbao_spv};
     VkSpecializationMapEntry quality = {.constantID = 0, .offset = 0, .size = sizeof preset};
     VkSpecializationInfo spec = {.mapEntryCount = 1, .pMapEntries = &quality,
                                  .dataSize = sizeof preset, .pData = &preset};
@@ -359,7 +362,7 @@ static void build_pipeline(VkCtx *c, unsigned variant) {
         pipe = vk_pipeline_compute_cached(c->device, &ci);
         vkDestroyShaderModule(c->device, m, NULL);
     }
-    const char *format = variant == CONTACT_PIPE ? "R11G11B10F" : "RGBA8 native AO";
+    const char *format = variant == CONTACT_PIPE ? "R11G11B10F" : variant == CONTACT_PIPE_FP16 ? "RGBA16F" : "RGBA8 native AO";
     if (!pipe) {
         __atomic_or_fetch(&C.pipeline_failed, bit, __ATOMIC_RELEASE);
         rt_log("vk: contact shadows and AO: the %s pipeline could not be created", format);
@@ -367,10 +370,10 @@ static void build_pipeline(VkCtx *c, unsigned variant) {
         C.pipe[variant] = pipe;
         __atomic_or_fetch(&C.pipeline_ready, bit, __ATOMIC_RELEASE);
         double ms = (plat_now_ns() - start) / 1e6;
-        if (variant == CONTACT_PIPE && C.strength)
+        if (contact && C.strength)
             rt_log("vk: contact shadows %s, strength %d%%%s (pipeline %.1f ms)", format, C.strength,
                    C.debug == 2 ? " (debug view: sun visibility)" : C.debug ? " (debug view)" : "", ms);
-        if (variant != CONTACT_PIPE && C.replacement_supported && C.storage)
+        if (!contact && C.replacement_supported && C.storage)
             rt_log("vk: %s %s pipeline ready in %.1f ms%s%s", ao_names[xegtao ? AO_XEGTAO : AO_HBAO_PLUS], format, ms,
                    xegtao ? ", quality " : "", xegtao ? ao_qualities[preset] : "");
     }
@@ -440,7 +443,7 @@ int vk_contact_is_gbuffer(const VkExec *ex, const VkExecTarget **scene, const Vk
     for (uint32_t i = 0; i < ex->pass_ncolor && i < 8; i++) {
         const VkExecTarget *t = &ex->color[i];
         if (!t->image || t->level || t->width != ex->pass_w || t->height != ex->pass_h) continue;
-        if (t->format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 && !*scene) *scene = t;
+        if ((t->format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 || (t->img && t->img->hdr_fp16 == VK_HDR_BACKING_SCENE)) && !*scene) *scene = t;
         if (t->format == VK_FORMAT_R32_SFLOAT && !*depth) *depth = t;
     }
     return *scene && *depth && (*scene)->img && ((*scene)->img->usage & VK_IMAGE_USAGE_STORAGE_BIT);
@@ -612,7 +615,8 @@ void vk_contact_exec(VkExec *ex, const VkExecJob *j) {
         pcv[14] = 0.0f;
     }
     if (!j->native_ao && !(ex->ao.mode == AO_RTAO && vk_rtgi_active())) pcv[14] = 0.0f;
-    unsigned variant = !j->native_ao ? CONTACT_PIPE : ex->ao.mode == AO_HBAO_PLUS ? 0 : 1 + ex->ao.quality;
+    unsigned variant = j->native_ao ? (ex->ao.mode == AO_HBAO_PLUS ? 0 : 1 + ex->ao.quality)
+                     : j->scene.format == VK_FORMAT_R16G16B16A16_SFLOAT ? CONTACT_PIPE_FP16 : CONTACT_PIPE;
     VkPipeline pipeline = contact_pipeline(variant);
     if (!pipeline) return;
     pcv[12] = pcv[3] > 0.0f ? (float)C.debug : 0.0f;

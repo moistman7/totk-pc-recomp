@@ -78,6 +78,7 @@ struct GfxShader {
     uint8_t iid[32];                                       // input id (see the keys at the top)
     uint32_t *spirv;
     uint64_t words;
+    struct GfxShader *hdr;
     char *reflection;                                      // the service's .res.json text, parsed into the fields below
     uint64_t reflection_size;
     // Reflection (reflect(), once per shader before it enters the cache)
@@ -507,6 +508,7 @@ static GfxShader *mem_find(const uint8_t key[32]) {
 
 static void shader_free(GfxShader *s) {
     for (int k = 0; k < GFX_RES_KINDS; k++) free(s->res[k]);
+    if (s->hdr) free(s->hdr->spirv), free(s->hdr);
     free(s->spirv), free(s->reflection), free(s);
 }
 
@@ -514,6 +516,21 @@ static void reflect(GfxShader *s);
 
 // Inserts s, or frees it and returns the entry another thread inserted first.
 static GfxShader *mem_insert(GfxShader *s) {
+    if (s->stage == GFX_STAGE_FS) {
+        uint64_t words;
+        uint32_t *code = vk_hdr_shader_variant(s->spirv, s->words, &words);
+        if (code) {
+            GfxShader *hdr = malloc(sizeof *hdr);
+            if (!hdr) free(code);
+            else {
+                // Both programs use the same reflected interface and on-disk translation key.
+                *hdr = *s;
+                hdr->spirv = code;
+                hdr->words = words;
+                s->hdr = hdr;
+            }
+        }
+    }
     plat_mutex_lock(&cache_lock);
     GfxShader **head = &buckets[(s->key[0] | s->key[1] << 8) % BUCKETS], *r = *head;
     while (r && memcmp(r->key, s->key, 32)) r = r->next;
@@ -596,7 +613,6 @@ static GfxShader *disk_load_from(const uint8_t key[32], const uint8_t *iid, int 
     reflect(s);
     if (s->stage == GFX_STAGE_FS) {
         vk_ao_patch_shader(&s->spirv, &s->words);
-        vk_hdr_shader_swap(&s->spirv, &s->words);
     } else if (s->stage == GFX_STAGE_VS) {
         s->captures_position = vk_rtao_patch_capture_shader(&s->spirv, &s->words);
     }   // the in-memory copy; the cache keeps its own
@@ -1742,6 +1758,8 @@ const uint32_t *gfx_shader_spirv(const GfxShader *s, uint64_t *words) {
     if (words) *words = s->words;
     return s->spirv;
 }
+
+const GfxShader *gfx_shader_hdr_variant(const GfxShader *s) { return s ? s->hdr : NULL; }
 
 int gfx_shader_stage(const GfxShader *s) { return s->stage; }
 

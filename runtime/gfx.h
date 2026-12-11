@@ -94,7 +94,8 @@ const uint32_t *gfx_shader_spirv(const GfxShader *s, uint64_t *words);
 const GfxShader *gfx_shader_own(const uint32_t *spirv, uint64_t words, const char *res_json);
 // vk_hdr.c: with TOTK_HDR=1, replaces a fragment shader's SPIR-V (malloc'd, *words long) by the HDR tonemap when it is
 // the game's tonemap; gfx_shader.c calls it for every fragment shader entering the cache.
-void vk_hdr_shader_swap(uint32_t **spirv, uint64_t *words);
+uint32_t *vk_hdr_shader_variant(const uint32_t *spirv, uint64_t words, uint64_t *variant_words);
+const GfxShader *gfx_shader_hdr_variant(const GfxShader *s);
 void vk_ao_patch_shader(uint32_t **spirv, uint64_t *words);
 int vk_rtao_patch_capture_shader(uint32_t **spirv, uint64_t *words);
 int gfx_shader_captures_position(const GfxShader *s);
