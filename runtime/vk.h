@@ -203,7 +203,8 @@ int vk_hdr_save_capture(const char *base, const uint8_t *pixels, uint32_t width,
 void vk_hdr_to_srgb8(const uint8_t *in, uint8_t *out, size_t px, VkFormat format);
 void vk_hdr_release(void);   // before the device goes away
 // The support buffer's HDR parameters (vk_exec_draw.c support_fill, read by shaders/hdr_tonemap.frag).
-void vk_hdr_support(float out[4]);
+#define VK_HDR_SUPPORT_FLOATS 12
+void vk_hdr_support(float out[VK_HDR_SUPPORT_FLOATS]);
 // vk_contact.c: screen-space contact shadows on the game's composed scene colour (TOTK_CONTACT_SHADOWS)
 int vk_contact_enabled(void);   // the scene colour images get storage usage (fixed at the first call)
 void vk_contact_prepare(void);   // at device creation: the passes' layouts; their pipelines build when a frame needs them
