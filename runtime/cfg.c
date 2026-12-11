@@ -799,7 +799,7 @@ static const CfgMeta metas[] = {
     {"AO_STRENGTH", "100", "0..300", LIVE},
     {"AO_RADIUS", "100", "25..300", LIVE},
     // Game
-    {"FPS_LIMIT", "60", "30|40|45|60|90|120|144|display", LIVE},
+    {"FPS_LIMIT", "60", "30..240|display", LIVE},
     {"FPS60", "1", "0|1", LIVE},
     {"FRAME_QUEUE", "0", "0|1", LIVE},
     {"FRAME_GEN", "off", "off|fsr3|dlssg", LIVE},   // the generator; vk_fg.cpp vk_fg_engine maps it (dlssg: vk_dlssg.cpp, at start)
