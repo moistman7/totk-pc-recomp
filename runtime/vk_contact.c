@@ -493,7 +493,7 @@ int vk_ao_native_target(const VkExec *ex) {
 // Why a draw's target cannot take the native AO pass: 0 it can, else the first condition that fails (ao_target_names).
 enum { AOT_NATIVE, AOT_SSAO, AOT_OFF, AOT_DEBUG, AOT_FORMAT, AOT_STORAGE, AOT_UNPLANNED, AOT_N };
 static const char *const ao_target_names[AOT_N] = {
-    "native", "game SSAO selected or a Vulkan mode not ready", "strength 0", "RTAO debug view",
+    "native", "game SSAO selected or a Vulkan mode not ready", "strength 0", "RTAO debug view or RTGI scene composite",
     "colour target 0 is not RGBA8 UNORM level 0", "colour target 0 has no storage usage (restart after choosing the mode)",
     "no matching AO job, keeping game SSAO"};
 
@@ -528,7 +528,7 @@ void vk_ao_note_draw(VkExec *ex) {
     if (__atomic_add_fetch(&AOD.total, 1, __ATOMIC_RELAXED) % 3600 == 0) {
         unsigned n[AOT_N];
         for (int k = 0; k < AOT_N; k++) n[k] = __atomic_load_n(&AOD.n[k], __ATOMIC_RELAXED);
-        rt_log("vk: game SSAO draws so far: %u native, %u game SSAO or not ready, %u off, %u debug, %u other or unplanned",
+        rt_log("vk: game SSAO draws so far: %u native, %u game SSAO or not ready, %u off, %u debug or GI, %u other or unplanned",
                n[AOT_NATIVE], n[AOT_SSAO], n[AOT_OFF], n[AOT_DEBUG], n[AOT_FORMAT] + n[AOT_STORAGE] + n[AOT_UNPLANNED]);
     }
 }
