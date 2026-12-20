@@ -23,8 +23,8 @@ uint64_t gfx_vsync_ticks(void);                            // ticks since start
 uint64_t gfx_vsync_time_ns(uint64_t tick);                 // kern_now_ns() time of a tick (pacing)
 double gfx_window_refresh_hz(void);                        // refresh rate of the window's monitor; 0 unknown
 int gfx_window_focused(void);
-uint64_t gfx_presents_shown(void);   // gfx_present.c: presents queued since the start (two a frame with frame generation)
-int gfx_frame_gen_live(void);        // vk_backend.c: the last frame was shown with a generated picture before it
+uint64_t gfx_presents_shown(void);   // gfx_present.c: pictures shown since the start (two a frame with frame generation; DLSS-G's only while the performance overlay is on)
+int gfx_frame_gen_live(void);        // vk_backend.c: the last frame was shown with a generated picture before it (FSR 3 only)
 int gfx_picture_rect(float out[4]);   // where the last present put the picture, fractions of the swapchain (x, y, w, h); 0 before one
 void gfx_present_hold(int on);      // 1: the window keeps its last picture, nothing new is presented (quick load)
 // NVIDIA Reflex (gfx_present.c, VK_NV_low_latency2): the NVN front end and the input service mark a frame's stages.
@@ -94,7 +94,13 @@ const uint32_t *gfx_shader_spirv(const GfxShader *s, uint64_t *words);
 const GfxShader *gfx_shader_own(const uint32_t *spirv, uint64_t words, const char *res_json);
 // vk_hdr.c: with TOTK_HDR=1, replaces a fragment shader's SPIR-V (malloc'd, *words long) by the HDR tonemap when it is
 // the game's tonemap; gfx_shader.c calls it for every fragment shader entering the cache.
-void vk_hdr_shader_swap(uint32_t **spirv, uint64_t *words);
+uint32_t *vk_hdr_shader_variant(const uint32_t *spirv, uint64_t words, uint64_t *variant_words);
+const GfxShader *gfx_shader_hdr_variant(const GfxShader *s);
+void vk_ao_patch_shader(uint32_t **spirv, uint64_t *words);
+int vk_rtao_patch_capture_shader(uint32_t **spirv, uint64_t *words);
+int gfx_shader_captures_position(const GfxShader *s);
+int gfx_shader_discards_fragments(const GfxShader *s);
+uint64_t gfx_shader_guest_spirv_hash(const GfxShader *s);   // FS: the translated SPIR-V's FNV-1a before in-memory edits, else 0
 uint64_t gfx_shader_failures(void);                         // failed translations; feeds GfxStats.shader_failures
 // Reflection: parsed once per shader from the translator's .res.json and the SPIR-V before it enters the cache.
 enum { GFX_RES_UBO, GFX_RES_SSBO, GFX_RES_TEX, GFX_RES_IMG, GFX_RES_KINDS };

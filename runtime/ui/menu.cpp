@@ -39,6 +39,7 @@ extern "C" {
 #include "amiibo.h"
 #include "cheats.h"
 #include "cfg.h"
+#include "frame_rate.h"
 #include "fs.h"
 #include "input.h"
 #include "input_map.h"
@@ -50,15 +51,21 @@ extern "C" {
 #include "sysinfo.h"
 #include "ui/menu.h"
 #include "ui_text.h"
+#include "vk_dlssg.h"
 // host.h and vk.h pull in cpu.h, which is C only: the functions the menu needs from them, as declared there.
 void rt_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+int vk_hdr_active(void);
 void vk_queue_lock(void);
 void vk_queue_unlock(void);
 int vk_exec_replay_workers(void);
+int vk_hdr_active(void);
+int vk_hdr_is_pq(void);
+void vk_hdr_get_levels(float out[3]);
 void res_sizes(unsigned out[2], unsigned scene[2]);
 double frame_step_limit_hz(void);
 uint64_t gfx_presents_shown(void);   // gfx_present.c
 int gfx_frame_gen_live(void);        // vk_backend.c
+int vk_ao_needs_restart(void);       // vk_contact.c: a Vulkan AO mode chosen after a start with game SSAO
 extern const int rt_game_version;
 extern const char rt_port_version[];
 void cheats_frame(uint64_t frame);   // cheats.c
@@ -764,26 +771,19 @@ static void row_game_lang(void) {
     opt_choice_list("TOTK_LANG", UI_MENU_GAME_LANG, vals, names, n + 1, UI_MENU_GAME_LANG_DESC, cur);
 }
 
-// The frame limit (frame_rate.c): unset, the older fps60 = 0 still means 30. The monitor choice shows the rate it gives.
+// The slot below the lowest numeric cap uses the monitor's refresh rate.
 static void row_fps_limit() {
-    // 40 and 45: the Steam Deck's screen runs at 40 to 60 Hz (the OLED to 90); 40 divides 40 and 120 Hz evenly
-    // 72 divides 144 Hz evenly, 80 divides 240 Hz evenly.
-    static const char *const vals[] = {"30", "40", "45", "60", "72", "80", "90", "120", "144", "display"};
-    static const UiTextId ids[] = {UI_MENU_FPS_30, UI_MENU_FPS_40, UI_MENU_FPS_45,  UI_MENU_FPS_60,  UI_MENU_FPS_72,
-                                   UI_MENU_FPS_80, UI_MENU_FPS_90, UI_MENU_FPS_120, UI_MENU_FPS_144, UI_MENU_FPS_DISPLAY};
-    static_assert(sizeof vals / sizeof *vals == sizeof ids / sizeof *ids);
-    enum { N = sizeof vals / sizeof *vals };
-    const char *names[N];
-    for (int i = 0; i < N; i++) names[i] = menu_text(ids[i]);
-    static char display[64];
+    char display[64];
     double hz = gfx_window_refresh_hz();
+    const char *monitor = menu_text(UI_MENU_FPS_DISPLAY);
     if (hz > 0) {
         snprintf(display, sizeof display, menu_text(UI_MENU_FPS_DISPLAY_HZ), hz);
-        names[N - 1] = display;
+        monitor = display;
     }
-    const char *set = cfg_get("TOTK_FPS_LIMIT"), *old = cfg_get("TOTK_FPS60");
-    int cur = (!set || !*set) && old && !strcmp(old, "0") ? 0 : -1;
-    opt_choice_list("TOTK_FPS_LIMIT", UI_MENU_FPS_LIMIT, vals, names, N, UI_MENU_FPS_LIMIT_DESC, cur);
+    constexpr int monitor_slot = LIMIT_MIN_HZ - 1;
+    int fps = frame_limit_setting();
+    opt_slider_track_choice("TOTK_FPS_LIMIT", UI_MENU_FPS_LIMIT, monitor_slot, LIMIT_MAX_HZ,
+                            UI_MENU_FPS_LIMIT_DESC, fps ? fps : monitor_slot, "display", monitor, menu_text(UI_MENU_OV_FPS));
 }
 
 // The menu's name of a TOTK_VK_PRESENT mode (gfx_window_present_mode); NULL for another.
@@ -824,12 +824,12 @@ static void rows_color(void) {
                 cfg_save();
             }
     }
-    bool moved = opt_slider("TOTK_COLOR_BRIGHTNESS", UI_MENU_COLOR_BRIGHTNESS, -30, 30, UI_MENU_COLOR_BRIGHTNESS_DESC, 1,
+    bool moved = opt_slider_track("TOTK_COLOR_BRIGHTNESS", UI_MENU_COLOR_BRIGHTNESS, -30, 30, UI_MENU_COLOR_BRIGHTNESS_DESC, 1,
                             "%+.0f %%");
-    moved |= opt_slider("TOTK_COLOR_CONTRAST", UI_MENU_COLOR_CONTRAST, 70, 150, UI_MENU_COLOR_CONTRAST_DESC, 5, "%.0f %%");
-    moved |= opt_slider("TOTK_COLOR_SATURATION", UI_MENU_COLOR_SATURATION, 50, 200, UI_MENU_COLOR_SATURATION_DESC, 5,
+    moved |= opt_slider_track("TOTK_COLOR_CONTRAST", UI_MENU_COLOR_CONTRAST, 70, 150, UI_MENU_COLOR_CONTRAST_DESC, 5, "%.0f %%");
+    moved |= opt_slider_track("TOTK_COLOR_SATURATION", UI_MENU_COLOR_SATURATION, 50, 200, UI_MENU_COLOR_SATURATION_DESC, 5,
                         "%.0f %%");
-    moved |= opt_slider("TOTK_COLOR_GAMMA", UI_MENU_COLOR_GAMMA, 0.8f, 1.2f, UI_MENU_COLOR_GAMMA_DESC, 0.02f, "%.2f");
+    moved |= opt_slider_track("TOTK_COLOR_GAMMA", UI_MENU_COLOR_GAMMA, 0.8f, 1.2f, UI_MENU_COLOR_GAMMA_DESC, 0.02f, "%.2f");
     if (moved && strcmp(cfg_value("TOTK_COLOR_PRESET"), "custom")) {
         cfg_set("TOTK_COLOR_PRESET", "custom");
         cfg_save();
@@ -870,6 +870,22 @@ static void tab_screen(float scale) {
     opt_toggle("TOTK_LOD_STEADY", UI_MENU_LOD_STEADY, UI_MENU_LOD_STEADY_DESC);
     opt_slider("TOTK_PCSS", UI_MENU_PCSS, 0, 200, UI_MENU_PCSS_DESC, 10, "%.0f %%");
     opt_slider("TOTK_CONTACT_SHADOWS", UI_MENU_CONTACT_SHADOWS, 0, 100, UI_MENU_CONTACT_SHADOWS_DESC, 10, "%.0f %%");
+    static const UiTextId ao[] = {UI_MENU_AO_SSAO, UI_MENU_AO_HBAO_PLUS, UI_MENU_AO_XEGTAO, UI_MENU_AO_RTAO};
+    opt_choice("TOTK_AO_MODE", UI_MENU_AO, ao, cfg_bool("TOTK_RTAO_EXPERIMENTAL") ? 4 : 3, UI_MENU_AO_DESC,
+               vk_ao_needs_restart() ? menu_text(UI_MENU_AFTER_RESTART) : nullptr);
+    if (!strcmp(cfg_value("TOTK_AO_MODE"), "xegtao") || !strcmp(cfg_value("TOTK_AO_MODE"), "rtao")) {
+        static const UiTextId quality[] = {UI_MENU_AO_LOW, UI_MENU_AO_MEDIUM, UI_MENU_AO_HIGH, UI_MENU_AO_ULTRA};
+        bool rt = !strcmp(cfg_value("TOTK_AO_MODE"), "rtao");   // one setting: XeGTAO's samples or RTAO's rays
+        opt_choice("TOTK_AO_QUALITY", rt ? UI_MENU_RTAO_QUALITY : UI_MENU_AO_QUALITY, quality, 4,
+                   rt ? UI_MENU_RTAO_QUALITY_DESC : UI_MENU_AO_QUALITY_DESC);
+        if (rt) {   // ray-traced GI rides on RTAO's rays
+            opt_toggle("TOTK_RTGI", UI_MENU_RTGI, UI_MENU_RTGI_DESC);
+            if (cfg_bool("TOTK_RTGI"))
+                opt_slider("TOTK_RTGI_STRENGTH", UI_MENU_RTGI_STRENGTH, 0, 300, UI_MENU_RTGI_STRENGTH_DESC, 10, "%.0f %%");
+        }
+    }
+    opt_slider("TOTK_AO_STRENGTH", UI_MENU_AO_STRENGTH, 0, 300, UI_MENU_AO_STRENGTH_DESC, 5, "%.0f %%");
+    opt_slider("TOTK_AO_RADIUS", UI_MENU_AO_RADIUS, 25, 300, UI_MENU_AO_RADIUS_DESC, 5, "%.0f %%");
     const char *engine = row_scene_upscaler();
     if (strcmp(engine, "off")) {   // the mode serves both engines
         static const UiTextId dlss[] = {UI_MENU_DLSS_DLAA, UI_MENU_DLSS_QUALITY, UI_MENU_DLSS_BALANCED,
@@ -879,8 +895,9 @@ static void tab_screen(float scale) {
     if (!strcmp(engine, "fsr3") || !strcmp(engine, "fsr4"))   // FSR's own sharpening (vk_dlaa.c fsr_evaluate)
         opt_slider("TOTK_FSR_SHARPNESS", UI_MENU_FSR_SHARPNESS, 0, 100, UI_MENU_FSR_SHARPNESS_DESC, 5, "%.0f %%");
     if (!strcmp(engine, "dlss")) {   // DLSS's model, its characters' mask and its other switches (FSR has none)
-        static const UiTextId preset[] = {UI_MENU_DLSS_PRESET_DEFAULT, UI_MENU_DLSS_PRESET_K, UI_MENU_DLSS_PRESET_J};
-        opt_choice("TOTK_DLSS_PRESET", UI_MENU_DLSS_PRESET, preset, 3, UI_MENU_DLSS_PRESET_DESC);
+        static const UiTextId preset[] = {UI_MENU_DLSS_PRESET_DEFAULT, UI_MENU_DLSS_PRESET_K, UI_MENU_DLSS_PRESET_J,
+                                          UI_MENU_DLSS_PRESET_M, UI_MENU_DLSS_PRESET_L};
+        opt_choice("TOTK_DLSS_PRESET", UI_MENU_DLSS_PRESET, preset, 5, UI_MENU_DLSS_PRESET_DESC);
         static const UiTextId chars[] = {UI_MENU_DLSS_CHARS_OFF, UI_MENU_DLSS_CHARS_LIGHT, UI_MENU_DLSS_CHARS_MEDIUM,
                                          UI_MENU_DLSS_CHARS_FULL};
         opt_choice("TOTK_DLSS_CHAR_MASK", UI_MENU_DLSS_CHARS, chars, 4, UI_MENU_DLSS_CHARS_DESC);
@@ -890,13 +907,50 @@ static void tab_screen(float scale) {
     static const UiTextId reflex[] = {UI_MENU_REFLEX_OFF, UI_MENU_REFLEX_AUTO, UI_MENU_REFLEX_ON, UI_MENU_REFLEX_BOOST};
     opt_choice("TOTK_REFLEX", UI_MENU_REFLEX, reflex, 4, UI_MENU_REFLEX_DESC);
     opt_toggle("TOTK_FXAA", UI_MENU_FXAA, UI_MENU_FXAA_DESC);
-    rows_color();
+    const bool hdr_active = vk_hdr_active() != 0;
+    if (!hdr_active) rows_color();
     opt_group(UI_MENU_HDR_GROUP);
     opt_toggle("TOTK_HDR", UI_MENU_HDR, UI_MENU_HDR_DESC);
-    opt_slider("TOTK_HDR_PEAK_NITS", UI_MENU_HDR_PEAK, 400, 10000, UI_MENU_HDR_PEAK_DESC, 50, "%.0f");
-    opt_slider("TOTK_HDR_GAME_NITS", UI_MENU_HDR_GAME, 80, 500, UI_MENU_HDR_GAME_DESC, 5, "%.0f");
-    opt_slider("TOTK_HDR_UI_NITS", UI_MENU_HDR_UI, 80, 500, UI_MENU_HDR_UI_DESC, 5, "%.0f");
-    opt_slider("TOTK_HDR_HUE", UI_MENU_HDR_HUE, 0, 100, UI_MENU_HDR_HUE_DESC, 5, "%.0f %%");
+    if (hdr_active) {
+        const char *const formats[] = {"auto", "hdr10", "scrgb"};
+        const char *const names[] = {menu_text(UI_MENU_AUTO), "HDR10", "scRGB"};
+        opt_choice_list("TOTK_HDR_FORMAT", UI_MENU_HDR_FORMAT, formats, names, 3, UI_MENU_HDR_FORMAT_DESC);
+        float levels[3];
+        vk_hdr_get_levels(levels);
+        opt_auto_nits("TOTK_HDR_PEAK_NITS", UI_MENU_HDR_PEAK, 100, 10000, UI_MENU_HDR_PEAK_DESC, 50, levels[0]);
+        opt_auto_nits("TOTK_HDR_GAME_NITS", UI_MENU_HDR_GAME, 80, 500, UI_MENU_HDR_GAME_DESC, 5, levels[1]);
+        opt_auto_nits("TOTK_HDR_UI_NITS", UI_MENU_HDR_UI, 80, 500, UI_MENU_HDR_UI_DESC, 5, levels[2]);
+        static const UiTextId patterns[] = {UI_MENU_OFF, UI_MENU_HDR_PATTERN_BLACK, UI_MENU_HDR_PEAK};
+        opt_choice("TOTK_HDR_PATTERN", UI_MENU_HDR_PATTERN, patterns, 3, UI_MENU_HDR_PATTERN_DESC);
+        opt_slider_track("TOTK_HDR_HUE", UI_MENU_HDR_HUE, 0, 100, UI_MENU_HDR_HUE_DESC, 5, "%.0f %%");
+        opt_slider_track("TOTK_HDR_HIGHLIGHT_BOOST", UI_MENU_HDR_BOOST, 0, 200, UI_MENU_HDR_BOOST_DESC, 5, "%.0f %%");
+        opt_slider_track("TOTK_HDR_COLOR_EXPANSION", UI_MENU_HDR_EXPANSION, 0, 100, UI_MENU_HDR_EXPANSION_DESC, 5, "%.0f %%");
+        opt_toggle("TOTK_HDR_SCENE_FP16", UI_MENU_HDR_SCENE_FP16, UI_MENU_HDR_SCENE_FP16_DESC);
+        if (vk_hdr_is_pq()) {
+            opt_toggle("TOTK_HDR_DITHER", UI_MENU_HDR_DITHER, UI_MENU_HDR_DITHER_DESC);
+            if (cfg_bool("TOTK_HDR_DITHER"))
+                opt_slider_track("TOTK_HDR_DITHER_STRENGTH", UI_MENU_HDR_DITHER_STRENGTH, 0, 100, UI_MENU_HDR_DITHER_DESC,
+                                 5, "%.0f %%");
+        }
+        opt_group(UI_MENU_HDR_GRADE_GROUP);
+        opt_slider("TOTK_HDR_GRADE_EXPOSURE", UI_MENU_HDR_GRADE_EXPOSURE, -2, 2,
+                   UI_MENU_HDR_GRADE_EXPOSURE_DESC, 0.1f, "%+.1f EV");
+        opt_slider("TOTK_HDR_GRADE_CONTRAST", UI_MENU_HDR_GRADE_CONTRAST, 0.5f, 1.5f,
+                   UI_MENU_HDR_GRADE_CONTRAST_DESC, 0.05f, "%.2f");
+        opt_slider("TOTK_HDR_GRADE_SHADOWS", UI_MENU_HDR_GRADE_SHADOWS, 0.5f, 1.5f,
+                   UI_MENU_HDR_GRADE_SHADOWS_DESC, 0.05f, "%.2f");
+        opt_slider("TOTK_HDR_GRADE_HIGHLIGHTS", UI_MENU_HDR_GRADE_HIGHLIGHTS, 0.5f, 1.5f,
+                   UI_MENU_HDR_GRADE_HIGHLIGHTS_DESC, 0.05f, "%.2f");
+        opt_slider("TOTK_HDR_GRADE_SATURATION", UI_MENU_HDR_GRADE_SATURATION, 0, 2,
+                   UI_MENU_HDR_GRADE_SATURATION_DESC, 0.05f, "%.2f");
+        opt_group(UI_MENU_HDR_POST_GROUP);
+        opt_slider("TOTK_HDR_BLOOM", UI_MENU_HDR_BLOOM, 0, 4,
+                   UI_MENU_HDR_BLOOM_DESC, 0.05f, "%.2f");
+        opt_slider("TOTK_HDR_SHARPEN", UI_MENU_HDR_SHARPEN, 0, 1,
+                   UI_MENU_HDR_SHARPEN_DESC, 0.05f, "%.2f");
+        opt_slider("TOTK_HDR_VIGNETTE", UI_MENU_HDR_VIGNETTE, 0, 1,
+                   UI_MENU_HDR_VIGNETTE_DESC, 0.05f, "%.2f");
+    }
     opt_end();
 }
 
@@ -983,8 +1037,18 @@ static void restart_confirm(bool footer = false, bool profiles = false);
 static void tab_game(float scale, const updates::State &u) {
     opt_begin("##game", scale);
     row_fps_limit();
-    static const UiTextId frame_gen[] = {UI_MENU_FRAME_GEN_OFF, UI_MENU_FRAME_GEN_FSR3};
-    opt_choice("TOTK_FRAME_GEN", UI_MENU_FRAME_GEN, frame_gen, 2, UI_MENU_FRAME_GEN_DESC);
+    static const UiTextId frame_gen[] = {UI_MENU_FRAME_GEN_OFF, UI_MENU_FRAME_GEN_FSR3, UI_MENU_FRAME_GEN_DLSSG};
+    opt_choice("TOTK_FRAME_GEN", UI_MENU_FRAME_GEN, frame_gen, 3, UI_MENU_FRAME_GEN_DESC);
+#ifdef _WIN32
+    if (!strcmp(cfg_value("TOTK_FRAME_GEN"), "dlssg")) {
+        static const char *const values[] = {"2", "3", "4", "5", "6"};
+        static const char *const names[] = {"2x", "3x", "4x", "5x", "6x"};
+        constexpr unsigned count = sizeof values / sizeof values[0];
+        unsigned max = vk_dlssg_max_multiplier();
+        unsigned n = max >= 2 && max - 1 < count ? max - 1 : count;
+        opt_choice_list("TOTK_DLSSG_FRAMES", UI_MENU_DLSSG_MULTIPLIER, values, names, n, UI_MENU_DLSSG_MULTIPLIER_DESC);
+    }
+#endif
     opt_toggle("TOTK_FRAME_QUEUE", UI_MENU_FRAME_QUEUE, UI_MENU_FRAME_QUEUE_DESC);
     row_game_lang();
     static const UiTextId langs[] = {UI_MENU_MENU_LANG_AUTO, UI_MENU_LANGNAME_EN, UI_MENU_LANGNAME_RU,
@@ -1799,15 +1863,16 @@ static uint64_t g_perf_last_ns, g_perf_win_ns, g_perf_max_ns;
 static int g_perf_frames;
 static char g_perf_text[96];
 
-// Frame generation shows more pictures than the game draws (vk_backend.c present_pair): the presents a second over the
-// last half second while it runs, else 0. The overlay's frame counts stay the frames the game drew. (PR #1089's
+// Frame generation shows more pictures than the game draws (FSR 3: vk_backend.c present_pair; DLSS-G: the pictures
+// Streamline reports, vk_dlssg.cpp vk_dlssg_before_present): the pictures a second over the last half second while it
+// runs, else 0. The overlay's frame counts stay the frames the game drew. (PR #1089's
 // shown_tick, by xellow78-lgtm.)
 static double g_shown_fps;
 
 static void shown_tick(uint64_t now) {
     static uint64_t t0, n0;
     uint64_t n = gfx_presents_shown();
-    int live = gfx_frame_gen_live();
+    int live = gfx_frame_gen_live() || vk_dlssg_generating();   // FSR 3 (the port presents the pictures) or DLSS-G
     if (!live || !t0 || now - t0 > 2000000000ull) {
         t0 = now, n0 = n;
         if (!live) g_shown_fps = 0;

@@ -39,7 +39,10 @@ typedef struct VkCtx {
         has_calibrated,                     // VK_KHR/EXT_calibrated_timestamps (GPU idle split in the perf line)
         has_hdr_metadata,                   // VK_EXT_hdr_metadata (vk_hdr.c vk_hdr_metadata)
         has_nv_reflex,                      // VK_NV_low_latency2 (NVIDIA Reflex Low Latency)
-        has_amd_antilag;                    // VK_AMD_anti_lag (AMD Anti-Lag 2)
+        has_amd_antilag,                    // VK_AMD_anti_lag (AMD Anti-Lag 2)
+        has_ray_query,                      // acceleration structures and ray queries enabled for the RTAO probe
+        rtao_capture,                       // opt-in gameplay capture diagnostic
+        rtao_scene;                         // experimental playable RTAO
     // Feedback loops (maxwell.md 1.9, vk_exec_draw.c feedback_prepare): a draw samples a target of its open pass that
     // an earlier draw of the pass wrote. TOTK_FEEDBACK=0: VK_FEEDBACK_OFF (sampled in GENERAL without a barrier, the
     // old behaviour); VK_FEEDBACK_LAYOUT with VK_EXT_attachment_feedback_loop_layout and dynamicRenderingLocalRead
@@ -87,6 +90,9 @@ void vk_caps_init(VkCtx *c);                          // after it: pretend limit
 
 VkCtx *vk_ctx(void);                        // NULL until vk_init() succeeded
 int vk_init(void);                          // idempotent; 1 on success, 0 on failure (reason logged with rt_log)
+extern int vk_rtao_probe_requested;         // set before vk_init by the explicit probe entry point
+void vk_rtao_prepare(VkCtx *c);
+void vk_rtao_release(VkCtx *c);
 void vk_shutdown(void);
 int vk_selftest(void);                      // 0 on success
 // Call with the result of a failed queue submit, present or wait before stopping on it: VK_ERROR_DEVICE_LOST logs
@@ -163,8 +169,10 @@ int vk_present_blit_pair(VkImage gen, VkFormat gen_fmt, VkImage src, VkFormat fm
 // FSR 1 on the present (vk_fsr.c): records EASU (+ RCAS) of src's crop rectangle {x, y, w, h} into the rectangle out
 // {x, y, w, h} of dst, a swapchain image in TRANSFER_DST; src is in GENERAL and fmt its format. 0 = nothing recorded
 // (the setting says bilinear, no upscale is needed, or FSR is not available): the caller blits.
+VkImage vk_fsr_scale(VkCommandBuffer cb, unsigned slot, VkImage src, VkFormat fmt, int sw, int sh, const int crop[4],
+                     int dw, int dh, float max_channel, VkImageView *view);
 int vk_fsr_record(VkCommandBuffer cb, unsigned slot, VkImage src, VkFormat fmt, int sw, int sh, const int crop[4],
-                  VkImage dst, const int out[4]);
+                  VkImage dst, const int out[4], int hdr_output);
 void vk_fsr_release(void);   // before the device goes away
 void vk_reflex_submit_frame(uint64_t id);   // this thread's submissions belong to frame id (0: the game's current one)
 uint64_t vk_reflex_submit_id(void);
@@ -175,25 +183,38 @@ int vk_has_reflex(void);
 // scales that one instead, crop {0, 0, w, h}); VK_NULL_HANDLE = nothing recorded. src is in GENERAL, fmt its format.
 VkImage vk_color_record(VkCommandBuffer cb, unsigned slot, VkImage src, VkFormat fmt, const int crop[4]);
 void vk_color_release(void);   // before the device goes away
-// HDR output (vk_hdr.c). vk_hdr_wanted: TOTK_HDR, read once. vk_hdr_surface_format: the HDR10 surface format when wanted
-// and offered (1). vk_hdr_set_active: gfx_present.c says whether the swapchain is HDR10 (vk_hdr_active). vk_hdr_encode:
-// like vk_color_record, src's crop as PQ code values (RGBA16F, crop {0, 0, w, h}). vk_hdr_ui_target / vk_hdr_ui_compose:
-// the in-game menu's RGBA8 target, then blended onto the swapchain image. vk_hdr_to_srgb8: 10-bit PQ pixels to sRGB bytes.
+// HDR output (vk_hdr.c). vk_hdr_surface_format selects the output encoding when HDR is requested.
+// vk_hdr_encode converts the crop to PQ or linear scRGB values in RGBA16F for scaling and display.
 int vk_hdr_wanted(void);
+enum { VK_HDR_SDR, VK_HDR_HDR10, VK_HDR_SCRGB };
 void vk_hdr_off(void);   // probes that read back 8-bit swapchain pixels: SDR whatever the setting
 int vk_hdr_surface_format(const VkSurfaceFormatKHR *f, uint32_t n, VkSurfaceFormatKHR *out);
 void vk_hdr_metadata(VkSwapchainKHR sc, int new_sc);
 void vk_hdr_set_active(int on);
 int vk_hdr_active(void);
+int vk_hdr_is_pq(void);
+float vk_hdr_peak_nits(void);
+void vk_hdr_set_display_levels(float peak, float white);
+void vk_hdr_get_levels(float out[3]);
+int vk_hdr_linear_enabled(void);
+VkImage vk_hdr_present_linear(VkCommandBuffer cb, unsigned slot, VkImage src, VkFormat fmt, int sw, int sh,
+                              const int crop[4], int width, int height, const int picture[4], int encoding,
+                              VkFormat output_format, int menu, int *scaled);
 VkImage vk_hdr_encode(VkCommandBuffer cb, unsigned slot, VkImage src, VkFormat fmt, const int crop[4]);
+// Final HDR10 rounding at rect's output size. A null view selects the image returned by vk_hdr_encode.
+VkImage vk_hdr_dither(VkCommandBuffer cb, VkImage src, VkImageView view, const int rect[4]);
 VkImageView vk_hdr_ui_target(VkCommandBuffer cb, uint32_t w, uint32_t h);
 void vk_hdr_ui_compose(VkCommandBuffer cb, VkImageView dst_view, VkFormat fmt, uint32_t w, uint32_t h);
-void vk_hdr_to_srgb8(const uint8_t *in, uint8_t *out, size_t px, int a2r);
+int vk_hdr_save_capture(const char *base, const uint8_t *pixels, uint32_t width, uint32_t height, VkFormat format);
+void vk_hdr_to_srgb8(const uint8_t *in, uint8_t *out, size_t px, VkFormat format);
 void vk_hdr_release(void);   // before the device goes away
 // The support buffer's HDR parameters (vk_exec_draw.c support_fill, read by shaders/hdr_tonemap.frag).
-void vk_hdr_support(float out[4]);
+#define VK_HDR_SUPPORT_FLOATS 12
+void vk_hdr_support(float out[VK_HDR_SUPPORT_FLOATS]);
 // vk_contact.c: screen-space contact shadows on the game's composed scene colour (TOTK_CONTACT_SHADOWS)
-int vk_contact_strength(void);   // percent, 0 = off
+int vk_contact_enabled(void);   // the scene colour images get storage usage (fixed at the first call)
+void vk_contact_prepare(void);   // at device creation: the passes' layouts; their pipelines build when a frame needs them
+int vk_ao_needs_restart(void);   // a Vulkan AO mode is chosen but the scene images were made without storage usage
 void vk_contact_release(void);   // before the device goes away
 void vk_present_flip(void);
 int vk_present_is_immediate(void);   // the swapchain's actual mode after any fallback
@@ -608,6 +629,7 @@ typedef struct {
     uint8_t alpha_one;             // X format: sample alpha as 1 through the view swizzle
     uint8_t chan[4];               // TexVkFormat.chan: component order of a stand-in format, applied by the view swizzle
     uint8_t mirrored, gpu_owned;
+    uint8_t hdr_fp16;              // VK_HDR_BACKING_*: the guest format of an RGBA16F-backed texture
     uint8_t bound;                 // aliases physical-pool memory (physical and virtual pools)
     uint8_t block_views;           // BC image that renders through uncompressed views of its blocks (BLOCK_TEXEL_VIEW_
                                    // COMPATIBLE + EXTENDED_USAGE: only those views may use COLOR_ATTACHMENT)
@@ -622,6 +644,7 @@ typedef struct {
                                    // record live until the submission being recorded is done, and nothing may be cached
                                    // by its image handle, which the driver can hand out again after that
 } VkTexImage;
+enum { VK_HDR_BACKING_NONE, VK_HDR_BACKING_SCENE, VK_HDR_BACKING_DISPLAY };
 // The window texture the backend presents (vk_backend.c): *image and *format become the float picture the game copied
 // into it, when the last draw into it was that copy and the swapchain is HDR10.
 void vk_hdr_present_source(const VkTexImage *win, VkImage *image, VkFormat *format);
@@ -831,6 +854,7 @@ typedef struct VkPipeState {
                                            // (OP_PRIM_RESTART, set by op_draw_idx); dynamic state only
     uint8_t feedback;                      // the fragment shader samples an attachment of the pass in the feedback
                                            // layout: 1 colour, 2 depth/stencil (VK_PIPELINE_CREATE_*_FEEDBACK_LOOP_BIT_EXT)
+    uint8_t hud_alpha;                    // 1: opaque, 2: source alpha, 3: inverse source alpha
     blend_st blend[8];                    // OP_BIND_STATE kind 0, indexed by blend_st.target
     color_st color;                        // kinds 1-5
     chmask_st chmask;
@@ -905,6 +929,7 @@ int vk_pipeline_async_on(void);   // 1 after vk_pipeline_async_enable: graphics 
 // No-op without vk_pipeline_async_enable, with TOTK_PIPE_PREBUILD=0 or with TOTK_GPU=null.
 void vk_pipeline_prewarm(void);
 VkPipeline vk_pipeline_compute(const GfxShader *cs, const VkPipeInfo **info);
+VkPipeline vk_pipeline_compute_cached(VkDevice device, const VkComputePipelineCreateInfo *ci);   // any thread
 // Records every dynamic state that VkPipeState determines, after binding a graphics pipeline: cull mode, front face,
 // topology, depth and stencil tests and ops, depth bias enable, rasterizer discard, vertex input, and, where the GPU
 // has them dynamic, depth clamp, polygon mode, blend enables, equations, write masks and alpha to coverage. The replay

@@ -79,10 +79,14 @@ struct GfxShader {
     uint8_t iid[32];                                       // input id (see the keys at the top)
     uint32_t *spirv;
     uint64_t words;
+    struct GfxShader *hdr;
     char *reflection;                                      // the service's .res.json text, parsed into the fields below
     uint64_t reflection_size;
     // Reflection (reflect(), once per shader before it enters the cache)
     int stage;                                             // GFX_STAGE_*
+    uint64_t guest_spirv_hash;                             // FS: FNV-1a of the translated SPIR-V before in-memory edits
+    int captures_position;
+    int discards_fragments;
     GfxShaderRes *res[GFX_RES_KINDS];
     int nres[GFX_RES_KINDS];
     uint32_t in_mask, out_mask;                            // user Locations of Input / Output variables
@@ -506,6 +510,7 @@ static GfxShader *mem_find(const uint8_t key[32]) {
 
 static void shader_free(GfxShader *s) {
     for (int k = 0; k < GFX_RES_KINDS; k++) free(s->res[k]);
+    if (s->hdr) free(s->hdr->spirv), free(s->hdr);
     free(s->spirv), free(s->reflection), free(s);
 }
 
@@ -513,6 +518,21 @@ static void reflect(GfxShader *s);
 
 // Inserts s, or frees it and returns the entry another thread inserted first.
 static GfxShader *mem_insert(GfxShader *s) {
+    if (s->stage == GFX_STAGE_FS) {
+        uint64_t words;
+        uint32_t *code = vk_hdr_shader_variant(s->spirv, s->words, &words);
+        if (code) {
+            GfxShader *hdr = malloc(sizeof *hdr);
+            if (!hdr) free(code);
+            else {
+                // Both programs use the same reflected interface and on-disk translation key.
+                *hdr = *s;
+                hdr->spirv = code;
+                hdr->words = words;
+                s->hdr = hdr;
+            }
+        }
+    }
     plat_mutex_lock(&cache_lock);
     GfxShader **head = &buckets[(s->key[0] | s->key[1] << 8) % BUCKETS], *r = *head;
     while (r && memcmp(r->key, s->key, 32)) r = r->next;
@@ -593,7 +613,17 @@ static GfxShader *disk_load_from(const uint8_t key[32], const uint8_t *iid, int 
     s->reflection = (char *)res;
     s->reflection_size = res_size;
     reflect(s);
-    if (s->stage == GFX_STAGE_FS) vk_hdr_shader_swap(&s->spirv, &s->words);   // the in-memory copy; the cache keeps its own
+    if (s->stage == GFX_STAGE_FS) {   // the in-memory copy; the cache keeps its own
+        // Draw classification (vk_dlaa.c FXAA_FS, the scaling draw DLSS replaces) knows shaders by the translator's
+        // SPIR-V. The fingerprint is taken before the AO patch changes the instructions, so an edit cannot hide a
+        // shader DLSS replaces (that stretched the scene's top-left share over the screen).
+        uint64_t hash = 0xcbf29ce484222325ull;
+        for (uint64_t i = 0; i < spv_size; i++) hash = (hash ^ spv[i]) * 0x100000001b3ull;
+        s->guest_spirv_hash = hash;
+        vk_ao_patch_shader(&s->spirv, &s->words);
+    } else if (s->stage == GFX_STAGE_VS) {
+        s->captures_position = vk_rtao_patch_capture_shader(&s->spirv, &s->words);
+    }   // the in-memory copy; the cache keeps its own
     return s;
 }
 
@@ -731,6 +761,7 @@ static void add_res(GfxShader *s, int kind, const char *o, const char *e) {
 // SPIR-V opcodes and enumerants used below (SPIR-V 1.6 specification, section 3).
 enum { OP_ENTRY_POINT = 15, OP_EXECUTION_MODE = 16, OP_TYPE_INT = 21, OP_TYPE_FLOAT = 22, OP_TYPE_VECTOR = 23,
        OP_TYPE_ARRAY = 28, OP_TYPE_POINTER = 32, OP_VARIABLE = 59, OP_DECORATE = 71,
+       OP_KILL = 252, OP_TERMINATE_INVOCATION = 4416, OP_DEMOTE_TO_HELPER_INVOCATION = 5380,
        DEC_BUILTIN = 11, DEC_LOCATION = 30, DEC_COMPONENT = 31, SC_INPUT = 1, SC_OUTPUT = 3, EM_LOCAL_SIZE = 17 };
 
 // Interface Locations and the compute workgroup size from the module. Ids beyond 2^20 are ignored (Ryujinx modules stay
@@ -751,6 +782,8 @@ static void reflect_spirv(GfxShader *s) {
         if (!len || i + len > n) break;
         const uint32_t *a = w + i + 1;
         uint32_t id = len > 1 ? a[0] : 0;
+        if (op == OP_KILL || op == OP_TERMINATE_INVOCATION || op == OP_DEMOTE_TO_HELPER_INVOCATION)
+            s->discards_fragments = 1;
         if (op == OP_EXECUTION_MODE && len >= 6 && a[1] == EM_LOCAL_SIZE) {
             s->local[0] = a[2], s->local[1] = a[3], s->local[2] = a[4];
         } else if (op == OP_DECORATE && len >= 4 && id < bound) {
@@ -1589,6 +1622,8 @@ uint64_t gfx_shader_async_done(void) { return (uint64_t)n_async; }
 void gfx_shader_counts(uint64_t *keys, uint64_t *translated) { *keys = (uint64_t)n_keys, *translated = (uint64_t)n_xlated; }
 
 const uint8_t *gfx_shader_key(const GfxShader *s) { return s->key; }
+int gfx_shader_captures_position(const GfxShader *s) { return s && s->captures_position; }
+int gfx_shader_discards_fragments(const GfxShader *s) { return s && s->discards_fragments; }
 
 const uint8_t *gfx_shader_input_id(const GfxShader *s) { return s->iid; }
 
@@ -1744,6 +1779,9 @@ const uint32_t *gfx_shader_spirv(const GfxShader *s, uint64_t *words) {
     if (words) *words = s->words;
     return s->spirv;
 }
+
+const GfxShader *gfx_shader_hdr_variant(const GfxShader *s) { return s ? s->hdr : NULL; }
+uint64_t gfx_shader_guest_spirv_hash(const GfxShader *s) { return s ? s->guest_spirv_hash : 0; }
 
 int gfx_shader_stage(const GfxShader *s) { return s->stage; }
 

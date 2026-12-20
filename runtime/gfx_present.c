@@ -18,6 +18,7 @@
 #include <string.h>
 
 #include "cfg.h"
+#include "vk_dlssg.h"
 #include "flight.h"
 #include "fs.h"
 #include "gfx.h"
@@ -105,7 +106,7 @@ void gfx_window_closed(void) {
         plat_setenv("TOTK_REEXEC", NULL);   // the new process counts its own address-space retries (memory.c)
         if (!plat_restart()) rt_log("gfx: the restart could not start the game again");
     }
-    plat_exit(0);
+    plat_exit(0);   // with frame_gen = dlssg its hook ends the process without unloading Streamline (vk_dlssg_exit)
 }
 
 void gfx_window_request_restart(void) {
@@ -140,7 +141,7 @@ double gfx_window_refresh_hz(void) { return plat_cas32(&g_rate_mhz, 0, 0) / 1000
 static PlatRMutex g_pl;
 static VkSwapchainKHR g_sc;
 static VkFormat g_sc_fmt;
-static int g_sc_hdr;                        // HDR10 (TOTK_HDR, vk_hdr.c): PQ code values in Rec. 2020
+static int g_sc_hdr;                        // VK_HDR_* from vk_hdr_surface_format
 static VkExtent2D g_sc_ext;
 static int g_scaler;                        // the last present: 0 the game image 1:1, 1 scaled by the blit, 2 by FSR
 static uint32_t g_sc_n;
@@ -311,11 +312,15 @@ static uint64_t g_last_pid;                     // the last present ID presented
 static int g_reflex_mode = -1;   // 0=off, 1=on, 2=boost
 static uint32_t g_reflex_min_us = 1;
 
-static int reflex_mode_from_cfg(void) {
+static int reflex_mode_from_cfg(void) {   // called every present: the setting is read again only when one changes
+    static unsigned seen = ~0u;
+    static int mode;
+    unsigned version = cfg_version();
+    if (version == seen) return mode;
     const char *v = cfg_value("TOTK_REFLEX");
-    if (!v || !strcmp(v, "off") || !strcmp(v, "0")) return 0;
-    if (!strcmp(v, "boost") || !strcmp(v, "2")) return 2;
-    return 1;
+    mode = !v || !strcmp(v, "off") || !strcmp(v, "0") ? 0 : !strcmp(v, "boost") || !strcmp(v, "2") ? 2 : 1;
+    seen = version;
+    return mode;
 }
 
 static void reflex_apply_locked(void) {
@@ -425,13 +430,23 @@ void vk_reflex_present_frame(uint64_t id) {
     // g_blit_pid feeds flip_locked's VkPresentIdKHR (Reflex) and latency_note (TOTK_TRACE=perf); with neither, the
     // present skips the lock
     VkCtx *c = vk_ctx();
-    if (!vk_has_reflex() && !(c && c->has_amd_antilag) && !(rt_trace & RT_TRACE_PERF)) return;
+    if (!vk_has_reflex() && !(c && c->has_amd_antilag) && !(rt_trace & RT_TRACE_PERF) && !vk_dlssg_available()) return;
     plat_rmutex_lock(&g_pl);
     g_blit_pid = id;
     plat_rmutex_unlock(&g_pl);
 }
 
 void vk_reflex_marker(int marker, uint64_t pid) {
+    if (vk_dlssg_available()) {   // Streamline's PCL markers (DLSS-G)
+        // Streamline sets them with vkSetLatencyMarkerNV on the swapchain, which Vulkan wants externally synchronised
+        // with the acquire and the present (they run under g_pl on the present thread), as for the port's own markers
+        // below. The Reflex sleep stays outside the lock: Streamline's slReflexSleep also waits for the frame's start
+        // inside the call, and holding g_pl through that wait would stall the presents it waits for.
+        plat_rmutex_lock(&g_pl);
+        vk_dlssg_marker(marker, pid);
+        plat_rmutex_unlock(&g_pl);
+        return;
+    }
     VkCtx *c = vk_ctx();
     if (!c || !c->has_nv_reflex || !g_reflex_marker || g_reflex_mode <= 0 || !g_sc || !pid) return;
     plat_rmutex_lock(&g_pl);
@@ -447,6 +462,14 @@ void vk_reflex_marker(int marker, uint64_t pid) {
 }
 
 void vk_reflex_sleep(void) {
+    if (vk_dlssg_available()) {   // Streamline's Reflex sleep, for the frame about to begin (vk_reflex_frame_begin)
+        // slReflexSleep calls vkLatencySleepNV on the swapchain and waits for its semaphore before it returns. Keep
+        // both parts under the swapchain lock so acquire and present cannot use the swapchain at the same time.
+        plat_rmutex_lock(&g_pl);
+        vk_dlssg_sleep(__atomic_load_n(&g_reflex_frame_next, __ATOMIC_RELAXED) + 1);
+        plat_rmutex_unlock(&g_pl);
+        return;
+    }
     VkCtx *c = vk_ctx();
     if (!c || !c->has_nv_reflex || !g_reflex_sleep || !g_reflex_sem || g_reflex_mode <= 0 || !g_sc) return;
     uint64_t val = __atomic_add_fetch(&g_reflex_val, 1, __ATOMIC_RELAXED);
@@ -557,22 +580,28 @@ static void flip_one(void) {
         vk_reflex_marker(4, pid);   // VK_LATENCY_MARKER_PRESENT_START_NV
     }
     if (!generated) vk_antilag_present(frame_pid);
+    int sl = vk_dlssg_available() && !generated && frame_pid;   // DLSS-G: Streamline's present carries the frame's markers
+    if (sl) vk_dlssg_before_present(g_sc_ext.width, g_sc_ext.height, g_sc_fmt), vk_dlssg_marker(4, frame_pid);
     VkPresentInfoKHR pi = {.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
                            .pNext = with_id ? &pid_info : NULL,
                            .waitSemaphoreCount = 1,
                            .pWaitSemaphores = &g_render_done[idx], .swapchainCount = 1, .pSwapchains = &g_sc,
                            .pImageIndices = &idx};
     vk_queue_lock();
-    VkResult r = vkQueuePresentKHR(c->gfx_queue, &pi);
+    VkResult r = vk_sl.QueuePresentKHR(c->gfx_queue, &pi);
     vk_queue_unlock();
     if (with_id) vk_reflex_marker(5, pid);   // VK_LATENCY_MARKER_PRESENT_END_NV
+    if (sl) vk_dlssg_marker(5, frame_pid);
     if (c && !generated) latency_note(c, pid ? pid : frame_pid);
     vk_device_fault_report(r);
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) plat_xchg32(&g_dirty, 1);
     __atomic_add_fetch(&g_shown, 1, __ATOMIC_RELAXED);
 }
 
-uint64_t gfx_presents_shown(void) { return (uint64_t)__atomic_load_n(&g_shown, __ATOMIC_RELAXED); }
+// DLSS-G presents its own pictures inside Streamline's present: they are added to the port's presents
+uint64_t gfx_presents_shown(void) {
+    return (uint64_t)__atomic_load_n(&g_shown, __ATOMIC_RELAXED) + vk_dlssg_extra_presented();
+}
 
 // Every blit left waiting goes out, in order (g_pl held): before a swapchain rebuild and before the next blit (but the
 // pair's second); the device release drops them.
@@ -600,7 +629,7 @@ static void destroy_swapchain_locked(VkCtx *c) {
         g_sc_img[i] = VK_NULL_HANDLE;
     }
     g_sc_n = 0;
-    if (g_sc) vkDestroySwapchainKHR(c->device, g_sc, NULL);
+    if (g_sc) vk_sl.DestroySwapchainKHR(c->device, g_sc, NULL);   // Streamline's, as it created it (frame_gen = dlssg)
     g_sc = VK_NULL_HANDLE;
     __atomic_store_n(&g_present_got, "", __ATOMIC_RELEASE);
 }
@@ -608,8 +637,15 @@ static void destroy_swapchain_locked(VkCtx *c) {
 // The driver can return more images than requested. Every acquired index needs an image and a signal
 // semaphore. Keep g_sc_n at the initialized prefix so the usual teardown also handles a partial failure.
 static int setup_swapchain_images(VkCtx *c, VkFormat format) {
-    uint32_t count = MAX_IMAGES;
-    VkResult r = vkGetSwapchainImagesKHR(c->device, g_sc, &count, g_sc_img);
+    uint32_t count = 0;
+    VkResult r = vk_sl.GetSwapchainImagesKHR(c->device, g_sc, &count, NULL);
+    if (r == VK_SUCCESS && count && count <= MAX_IMAGES) {
+        memset(g_sc_img, 0, sizeof g_sc_img);
+        r = vk_sl.GetSwapchainImagesKHR(c->device, g_sc, &count, g_sc_img);
+        // Streamline may leave trailing slots empty.
+        if (r == VK_SUCCESS && count <= MAX_IMAGES)
+            while (count && !g_sc_img[count - 1]) count--;
+    }
     if (r != VK_SUCCESS || !count || count > MAX_IMAGES) {
         rt_log("gfx: cannot enumerate all swapchain images (%d, capacity %u)", (int)r, (unsigned)MAX_IMAGES);
         return 0;
@@ -658,7 +694,19 @@ static int build_swapchain(void) {
     }
     // UNORM: the blit writes the bytes the game wrote (no sRGB encode). TOTK_HDR: HDR10 when the surface offers it.
     VkSurfaceFormatKHR sf = fmts[0];
-    int hdr = vk_hdr_surface_format(fmts, nf, &sf), found = hdr;
+    int hdr = VK_HDR_SDR;
+    if (vk_hdr_wanted()) {
+        // Windows drivers can advertise HDR surface formats even while the monitor is in SDR mode.
+        static int logged_monitor_sdr;
+        if (wsys_monitor_hdr() != 0) {
+            logged_monitor_sdr = 0;
+            hdr = vk_hdr_surface_format(fmts, nf, &sf);
+        } else if (!logged_monitor_sdr) {
+            rt_log("hdr: the window's monitor is in SDR mode, so the swapchain stays SDR");
+            logged_monitor_sdr = 1;
+        }
+    }
+    int found = hdr;
     for (uint32_t i = 0; i < nf && !found; i++)
         if (fmts[i].format == VK_FORMAT_B8G8R8A8_UNORM && fmts[i].colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) { sf = fmts[i]; found = 1; }
     for (uint32_t i = 0; i < nf && !found; i++)
@@ -672,7 +720,7 @@ static int build_swapchain(void) {
     if (count > 8) count = 8;
 
     vk_queue_lock();
-    vkDeviceWaitIdle(c->device);
+    vk_sl.DeviceWaitIdle(c->device);
     VkSwapchainKHR old = g_sc;
     VkSwapchainLatencyCreateInfoNV sci = {
         .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_LATENCY_CREATE_INFO_NV,
@@ -689,7 +737,7 @@ static int build_swapchain(void) {
         .compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR, .presentMode = pick_present_mode(c->phys), .clipped = VK_TRUE,
         .oldSwapchain = old};
     VkSwapchainKHR replacement = VK_NULL_HANDLE;
-    VkResult r = vkCreateSwapchainKHR(c->device, &ci, NULL, &replacement);
+    VkResult r = vk_sl.CreateSwapchainKHR(c->device, &ci, NULL, &replacement);
     if (r != VK_SUCCESS) {
         rt_log("gfx: vkCreateSwapchainKHR failed (%d)", (int)r);
         // old was retired by this call. Drop it and retry with oldSwapchain = NULL at the next present, rather
@@ -709,8 +757,15 @@ static int build_swapchain(void) {
     present_mode_created(ci.presentMode);
     g_sc_fmt = sf.format;
     g_sc_hdr = hdr;
+    if (hdr) {
+        float peak, white;
+        wsys_hdr_levels(&peak, &white);
+        vk_hdr_set_display_levels(peak, white);
+    } else {
+        vk_hdr_set_display_levels(0, 0);
+    }
     vk_hdr_set_active(hdr);
-    if (hdr) vk_hdr_metadata(g_sc, 1);
+    if (hdr == VK_HDR_HDR10) vk_hdr_metadata(g_sc, 1);
     g_sc_ext = ext;
     free_capture();
     vk_queue_unlock();
@@ -749,7 +804,7 @@ static void sync_barrier(VkCommandBuffer cb, VkImage img, VkImageLayout from, Vk
 
 static int ensure_capture_buffer(void) {
     VkCtx *c = vk_ctx();
-    VkDeviceSize need = (VkDeviceSize)g_sc_ext.width * g_sc_ext.height * 4;
+    VkDeviceSize need = (VkDeviceSize)g_sc_ext.width * g_sc_ext.height * (g_sc_hdr == VK_HDR_SCRGB ? 8 : 4);
     if (g_cap_buf && g_cap_size == need) return 1;
     free_capture();
     VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = need, .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT};
@@ -896,7 +951,7 @@ static void save_capture(const char *path) {
     uint8_t *px = malloc(n);
     if (!px) return;
     int bgra = g_sc_fmt == VK_FORMAT_B8G8R8A8_UNORM || g_sc_fmt == VK_FORMAT_B8G8R8A8_SRGB;
-    if (g_sc_hdr) vk_hdr_to_srgb8(g_cap_ptr, px, n / 4, g_sc_fmt == VK_FORMAT_A2R10G10B10_UNORM_PACK32);
+    if (g_sc_hdr) vk_hdr_to_srgb8(g_cap_ptr, px, n / 4, g_sc_fmt);
     else for (size_t i = 0; i < n; i += 4) {
         px[i] = g_cap_ptr[i + (bgra ? 2 : 0)];
         px[i + 1] = g_cap_ptr[i + 1];
@@ -936,6 +991,93 @@ void gfx_fit_rect(int cw, int ch, int dw, int dh, int out[4]) {
 static volatile int32_t g_hold;
 void gfx_present_hold(int on) { plat_xchg32(&g_hold, on != 0); }
 
+static void present_blit(VkCommandBuffer cb, VkImage src, VkImage dst, const int from[4], const int to[4],
+                         int general, int hdr10) {
+    VkImage dithered = hdr10 ? vk_hdr_dither(cb, src, VK_NULL_HANDLE, to) : VK_NULL_HANDLE;
+    const int whole[4] = {0, 0, to[2], to[3]};
+    if (dithered) {
+        src = dithered;
+        from = whole;
+    } else if (general) {
+        sync_barrier(cb, src, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                     VK_ACCESS_2_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+    }
+    VkImageBlit region = {
+        .srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+        .srcOffsets = {{from[0], from[1], 0}, {from[0] + from[2], from[1] + from[3], 1}},
+        .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+        .dstOffsets = {{to[0], to[1], 0}, {to[0] + to[2], to[1] + to[3], 1}}};
+    vkCmdBlitImage(cb, src, general ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst,
+                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region, dithered ? VK_FILTER_NEAREST : VK_FILTER_LINEAR);
+    if (general && !dithered)
+        sync_barrier(cb, src, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_TRANSFER_BIT, 0,
+                     VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0);
+}
+
+static void draw_overlay(VkCommandBuffer cb, VkImageView view, VkAttachmentLoadOp load) {
+    VkRenderingAttachmentInfo ca = {.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = view,
+        .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, .loadOp = load, .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
+    VkRenderingInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, g_sc_ext},
+                          .layerCount = 1, .colorAttachmentCount = 1, .pColorAttachments = &ca};
+    vkCmdBeginRendering(cb, &ri);
+    menu_overlay_draw(cb);
+    vkCmdEndRendering(cb);
+}
+
+// DLSS frame generation's HUD-less picture for the frame this blit shows (g_blit_pid): the copy the replay took before
+// the HUD's first draw (vk_dlssg.h), made into a twin of the back buffer by the same steps present_image makes the back
+// buffer from the game's picture (black bars, HDR10 encode or colour adjustment, FSR or the blit; not the menu overlay,
+// which is UI), recorded first in cb and tagged for the frame. The vk_hdr/vk_color/vk_fsr calls take slots FRAMES * 2
+// on, apart from present_image's own (their source views are per slot); the intermediates they share are written
+// again by present_image's calls after this blit read them, which their barriers order (from every stage, UNDEFINED).
+// A frame without a copy gets a null tag.
+static void dlssg_hudless(VkCommandBuffer cb, unsigned slot, VkFormat fmt, int w, int h, const int rect[4],
+                          const int to[4]) {
+    uint64_t id = g_blit_pid;
+    VkImage src = VK_NULL_HANDLE, bb = VK_NULL_HANDLE;
+    VkFormat source_format = fmt;
+    if (vk_dlssg_hudless_source(cb, id, fmt, (uint32_t)w, (uint32_t)h, &src, &source_format))
+        bb = vk_dlssg_hudless_target(cb, g_sc_ext.width, g_sc_ext.height, g_sc_fmt);
+    if (!bb) {
+        vk_dlssg_hudless_tag(cb, id, VK_NULL_HANDLE);
+        vk_dlssg_ui_alpha_tag(cb, id, w, h, rect, to, g_sc_ext.width, g_sc_ext.height, 0);
+        return;
+    }
+    int cw = rect[2], ch = rect[3];
+    unsigned hs = slot + FRAMES * 2;
+    if (to[2] != (int)g_sc_ext.width || to[3] != (int)g_sc_ext.height) {
+        VkClearColorValue black = {.float32 = {0, 0, 0, 1}};
+        VkImageSubresourceRange all = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vkCmdClearColorImage(cb, bb, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &all);
+        sync_barrier(cb, bb, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                     VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                     VK_ACCESS_2_TRANSFER_WRITE_BIT);
+    }
+    // The same steps present_image takes: linear presentation where it runs, else the encode or colour adjustment, then
+    // FSR or the blit, so the generated frames match the picture around them.
+    int encode_sdr = !g_sc_hdr && fmt == VK_FORMAT_R16G16B16A16_SFLOAT && vk_hdr_wanted();
+    int scaled = 0;
+    VkImage linear = (g_sc_hdr && vk_hdr_linear_enabled()) || encode_sdr
+        ? vk_hdr_present_linear(cb, hs, src, source_format, w, h, rect, (int)g_sc_ext.width, (int)g_sc_ext.height, to, g_sc_hdr,
+                                g_sc_fmt, 0, &scaled)
+        : VK_NULL_HANDLE;
+    if (linear) {
+        const int whole[4] = {0, 0, (int)g_sc_ext.width, (int)g_sc_ext.height};
+        present_blit(cb, linear, bb, whole, whole, 1, 0);
+    } else {
+        VkImage graded = g_sc_hdr ? vk_hdr_encode(cb, hs, src, source_format, rect) : vk_color_record(cb, hs, src, source_format, rect);
+        const int grect[4] = {0, 0, cw, ch};
+        VkImage psrc = graded ? graded : src;
+        VkFormat pfmt = graded ? VK_FORMAT_R16G16B16A16_SFLOAT : source_format;
+        const int *prect = graded ? grect : rect;
+        int hdr_output = graded ? g_sc_hdr : VK_HDR_SDR;
+        if (!vk_fsr_record(cb, hs, psrc, pfmt, graded ? cw : w, graded ? ch : h, prect, bb, to, hdr_output))
+            present_blit(cb, psrc, bb, prect, to, 1, hdr_output == VK_HDR_HDR10);
+    }
+    vk_dlssg_hudless_tag(cb, id, bb);
+    vk_dlssg_ui_alpha_tag(cb, id, w, h, rect, to, g_sc_ext.width, g_sc_ext.height, 1);
+}
+
 // pair: 0 a present of its own; 1 frame generation's generated picture, the first of a pair; 2 the game's frame after
 // it, which leaves the first blit's present waiting in front of its own and draws the menu as that blit laid it out.
 // Returns 1 when the blit was submitted.
@@ -964,17 +1106,17 @@ static int present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w,
     }
     __atomic_store_n(&g_src[slot].busy, 0, __ATOMIC_RELEASE);
     uint32_t idx = 0;
-    VkResult r = vkAcquireNextImageKHR(c->device, g_sc, 1000000000ull, g_acquire[slot], VK_NULL_HANDLE, &idx);
+    VkResult r = vk_sl.AcquireNextImageKHR(c->device, g_sc, 1000000000ull, g_acquire[slot], VK_NULL_HANDLE, &idx);
     if (r == VK_ERROR_OUT_OF_DATE_KHR) {
         plat_xchg32(&g_dirty, 1);
         if (!create_swapchain()) goto out;
-        r = vkAcquireNextImageKHR(c->device, g_sc, 1000000000ull, g_acquire[slot], VK_NULL_HANDLE, &idx);
+        r = vk_sl.AcquireNextImageKHR(c->device, g_sc, 1000000000ull, g_acquire[slot], VK_NULL_HANDLE, &idx);
     }
     vk_device_fault_report(r);
     if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) goto out;     // lost, not ready: skip the frame
     if (r == VK_SUBOPTIMAL_KHR) plat_xchg32(&g_dirty, 1);
     vkResetFences(c->device, 1, &g_fence[slot]);
-    if (g_sc_hdr) vk_hdr_metadata(g_sc, 0);   // a changed peak or white goes to the display
+    if (g_sc_hdr == VK_HDR_HDR10) vk_hdr_metadata(g_sc, 0);   // a changed peak or white goes to the display
     if (g_th_pending[slot]) {   // that fence has signalled: the thumbnail its submission wrote is complete
         g_th_tag[g_th_pending[slot] % (uint64_t)g_th_n] = g_th_pending[slot];
         g_th_pending[slot] = 0;
@@ -1000,7 +1142,22 @@ static int present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w,
                   menu_overlay_frame(__atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED), &mt, &menu_shot);
         g_overlay_on = overlay;
     }
-    int cap = (g_capture || menu_shot) && ensure_capture_buffer();
+    static const char *hdr_capture;
+    static double hdr_capture_at;
+    static int hdr_capture_ready, hdr_capture_done;
+    if (!hdr_capture_ready) {
+        hdr_capture_ready = 1;
+        hdr_capture = cfg_get("TOTK_HDR_CAPTURE");
+        const char *at = cfg_get("TOTK_HDR_CAPTURE_AT");
+        if (at) {
+            char *end;
+            double seconds = strtod(at, &end);
+            if (end != at && !*end && seconds >= 0 && seconds <= 86400) hdr_capture_at = seconds;
+        }
+    }
+    int save_hdr = g_sc_hdr && pair != 1 && hdr_capture && *hdr_capture && !hdr_capture_done &&
+                   (double)frame_step_world_us() >= hdr_capture_at * 1e6;
+    int cap = (g_capture || menu_shot || save_hdr) && ensure_capture_buffer();
     int thumb = pair != 1 && g_th_n && ensure_thumbs();   // the flight recorder keeps the game's frames
 
     VkCommandBuffer cb = g_cb[slot];
@@ -1020,61 +1177,56 @@ static int present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w,
         for (int i = 0; i < 4; i++) g_pic[i] = (float)to[i] / (float)(i & 1 ? g_sc_ext.height : g_sc_ext.width);
         __atomic_store_n(&g_pic_ok, 1, __ATOMIC_RELEASE);
     }
-    if (to[2] != (int)g_sc_ext.width || to[3] != (int)g_sc_ext.height) {   // black bars beside or above and below it
-        VkClearColorValue black = {.float32 = {0, 0, 0, 1}};
-        VkImageSubresourceRange all = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        vkCmdClearColorImage(cb, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &all);
-        sync_barrier(cb, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                     VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_TRANSFER_BIT,
-                     VK_ACCESS_2_TRANSFER_WRITE_BIT);
+    if (pair == 0 && general && vk_dlssg_available()) dlssg_hudless(cb, slot, fmt, w, h, rect, to);
+    VkImageView menu_view = overlay && g_sc_hdr ? vk_hdr_ui_target(cb, g_sc_ext.width, g_sc_ext.height) : VK_NULL_HANDLE;
+    if (overlay && g_sc_hdr && !menu_view) overlay = 0;
+    if (menu_view) draw_overlay(cb, menu_view, VK_ATTACHMENT_LOAD_OP_CLEAR);
+
+    // A float-backed window stays linear if the monitor switches to SDR before the game recreates the textures.
+    int encode_sdr = !g_sc_hdr && fmt == VK_FORMAT_R16G16B16A16_SFLOAT && vk_hdr_wanted();
+    int scaled = 0;
+    VkImage linear = general && ((g_sc_hdr && vk_hdr_linear_enabled()) || encode_sdr)
+        ? vk_hdr_present_linear(cb, slot, src, fmt, w, h, rect, (int)g_sc_ext.width, (int)g_sc_ext.height, to,
+                                g_sc_hdr, g_sc_fmt, menu_view != VK_NULL_HANDLE, &scaled)
+        : VK_NULL_HANDLE;
+    if (linear) {
+        const int whole[4] = {0, 0, (int)g_sc_ext.width, (int)g_sc_ext.height};
+        present_blit(cb, linear, dst, whole, whole, 1, 0);
+        g_scaler = scaled ? 2 : cw != to[2] || ch != to[3];
+    } else {
+        if (to[2] != (int)g_sc_ext.width || to[3] != (int)g_sc_ext.height) {   // black bars beside or above and below it
+            VkClearColorValue black = {.float32 = {0, 0, 0, 1}};
+            VkImageSubresourceRange all = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            vkCmdClearColorImage(cb, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &all);
+            sync_barrier(cb, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                         VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                         VK_ACCESS_2_TRANSFER_WRITE_BIT);
+        }
+        // Colour adjustment (TOTK_COLOR_*, vk_color.c), or on an HDR10 swapchain the PQ encode (vk_hdr.c; the adjustment is
+        // for SDR): a copy of the crop takes the game image's place below
+        VkImage graded = !general ? VK_NULL_HANDLE : g_sc_hdr ? vk_hdr_encode(cb, slot, src, fmt, rect)
+                                                             : vk_color_record(cb, slot, src, fmt, rect);
+        const int grect[4] = {0, 0, cw, ch};
+        VkImage psrc = graded ? graded : src;
+        VkFormat pfmt = graded ? VK_FORMAT_R16G16B16A16_SFLOAT : fmt;
+        const int *prect = graded ? grect : rect;
+        // FSR (TOTK_UPSCALER) when the picture's rectangle is larger than the crop; else the bilinear blit
+        int hdr_output = graded ? g_sc_hdr : VK_HDR_SDR;
+        int fsr = general && vk_fsr_record(cb, slot, psrc, pfmt, graded ? cw : w, graded ? ch : h, prect, dst, to, hdr_output);
+        g_scaler = fsr ? 2 : cw != to[2] || ch != to[3];
+        if (!fsr) present_blit(cb, psrc, dst, prect, to, general, hdr_output == VK_HDR_HDR10);
     }
-    // Colour adjustment (TOTK_COLOR_*, vk_color.c), or on an HDR10 swapchain the PQ encode (vk_hdr.c; the adjustment is
-    // for SDR): a copy of the crop takes the game image's place below
-    VkImage graded = !general ? VK_NULL_HANDLE : g_sc_hdr ? vk_hdr_encode(cb, slot, src, fmt, rect)
-                                                         : vk_color_record(cb, slot, src, fmt, rect);
-    const int grect[4] = {0, 0, cw, ch};
-    VkImage psrc = graded ? graded : src;
-    VkFormat pfmt = graded ? VK_FORMAT_R16G16B16A16_SFLOAT : fmt;
-    const int *prect = graded ? grect : rect;
-    // FSR (TOTK_UPSCALER) when the picture's rectangle is larger than the crop; else the bilinear blit
-    int fsr = general && vk_fsr_record(cb, slot, psrc, pfmt, graded ? cw : w, graded ? ch : h, prect, dst, to);
-    g_scaler = fsr ? 2 : cw != to[2] || ch != to[3];
-    if (!fsr) {
-        if (general)   // a GENERAL source (vk_texture.c images): earlier submissions' writes become visible to the blit here
-            sync_barrier(cb, psrc, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                         VK_ACCESS_2_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
-        VkImageBlit region = {
-            .srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
-            .srcOffsets = {{prect[0], prect[1], 0}, {prect[0] + cw, prect[1] + ch, 1}},
-            .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .dstOffsets = {{to[0], to[1], 0}, {to[0] + to[2], to[1] + to[3], 1}}};
-        vkCmdBlitImage(cb, psrc, general ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst,
-                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region, VK_FILTER_LINEAR);
-        if (general)   // later submissions that write the source wait for the blit's read
-            sync_barrier(cb, psrc, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_TRANSFER_BIT, 0,
-                         VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0);
-    }
-    // last: the image's layout, and the stage and access of its last write, as each step leaves it
+    // Last layout, stage and access after each step that writes to the swapchain.
     VkImageLayout last = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     VkPipelineStageFlags2 last_stage = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
     VkAccessFlags2 last_write = VK_ACCESS_2_TRANSFER_WRITE_BIT;
-    // HDR10: the menu goes into vk_hdr.c's RGBA8 image, which is then blended onto the swapchain image at the HUD's white
-    VkImageView menu_view = overlay && g_sc_hdr ? vk_hdr_ui_target(cb, g_sc_ext.width, g_sc_ext.height) : VK_NULL_HANDLE;
-    if (overlay && g_sc_hdr && !menu_view) overlay = 0;
-    if (overlay) {
+    // Linear HDR already composited the menu. SDR draws over its swapchain, as does the HDR fallback.
+    if (overlay && (!linear || !g_sc_hdr)) {
         sync_barrier(cb, dst, last, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, last_stage, last_write,
                      VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
                      VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
-        VkRenderingAttachmentInfo ca = {.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-                                        .imageView = menu_view ? menu_view : g_sc_view[idx],
-                                        .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                                        .loadOp = menu_view ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD,
-                                        .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
-        VkRenderingInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, g_sc_ext}, .layerCount = 1,
-                              .colorAttachmentCount = 1, .pColorAttachments = &ca};
-        vkCmdBeginRendering(cb, &ri);
-        menu_overlay_draw(cb);
-        vkCmdEndRendering(cb);
         if (menu_view) vk_hdr_ui_compose(cb, g_sc_view[idx], g_sc_fmt, g_sc_ext.width, g_sc_ext.height);
+        else draw_overlay(cb, g_sc_view[idx], VK_ATTACHMENT_LOAD_OP_LOAD);
         last = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
         last_stage = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
         last_write = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
@@ -1139,13 +1291,18 @@ static int present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w,
         rt_log("gfx: present submit failed (%d; recovery submit %d)", (int)r, (int)rr);
     }
     g_frame++;
-    if (done && cap) {
-        vkWaitForFences(c->device, 1, &g_fence[slot], VK_TRUE, 5000000000ull);
-        vmaInvalidateAllocation(c->vma, g_cap_alloc, 0, VK_WHOLE_SIZE);
+    if (done && cap &&
+        vkWaitForFences(c->device, 1, &g_fence[slot], VK_TRUE, 5000000000ull) == VK_SUCCESS &&
+        vmaInvalidateAllocation(c->vma, g_cap_alloc, 0, VK_WHOLE_SIZE) == VK_SUCCESS) {
         g_cap_w = (int)g_sc_ext.width;
         g_cap_h = (int)g_sc_ext.height;
         g_cap_valid = 1;
         if (menu_shot) save_capture(menu_shot);
+        if (save_hdr && r == VK_SUCCESS) {
+            hdr_capture_done = 1;
+            if (!vk_hdr_save_capture(hdr_capture, g_cap_ptr, (uint32_t)g_cap_w, (uint32_t)g_cap_h, g_sc_fmt))
+                rt_log("hdr: capture failed for %s", hdr_capture);
+        }
     }
 out:
     plat_rmutex_unlock(&g_pl);
@@ -1213,14 +1370,13 @@ void gfx_window_release_vk(void) {
     plat_rmutex_lock(&g_pl);
     if (c && g_started) {
         vk_queue_lock();
-        vkDeviceWaitIdle(c->device);
+        vk_sl.DeviceWaitIdle(c->device);
         vk_queue_unlock();
         g_flip_n = 0;   // their blits are done (device idle); the swapchain goes away unpresented
         menu_vk_release();
         vk_fsr_release();
         vk_color_release();
         vk_hdr_release();
-        vk_contact_release();
         if (g_reflex_sem) {
             vkDestroySemaphore(c->device, g_reflex_sem, NULL);
             g_reflex_sem = VK_NULL_HANDLE;
@@ -1243,9 +1399,12 @@ void gfx_window_release_vk(void) {
             g_sc_view[i] = VK_NULL_HANDLE;
         }
         if (g_pool) vkDestroyCommandPool(c->device, g_pool, NULL);
-        if (g_sc) vkDestroySwapchainKHR(c->device, g_sc, NULL);
-        if (g_surface) vkDestroySurfaceKHR(c->instance, g_surface, NULL);
+        if (g_sc) vk_sl.DestroySwapchainKHR(c->device, g_sc, NULL);
+        if (g_surface) vk_sl.DestroySurfaceKHR(c->instance, g_surface, NULL);
         g_sc = VK_NULL_HANDLE; g_surface = VK_NULL_HANDLE; g_pool = VK_NULL_HANDLE; g_sc_n = 0;
+        g_sc_hdr = VK_HDR_SDR;
+        vk_hdr_set_active(VK_HDR_SDR);
+        vk_hdr_set_display_levels(0, 0);
         g_started = 0;     // the window and its thread stay; the next gfx_window_start makes a new surface
     }
     plat_rmutex_unlock(&g_pl);

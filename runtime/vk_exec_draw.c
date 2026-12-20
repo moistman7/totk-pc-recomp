@@ -37,10 +37,10 @@
 #define MAX_DESC 1024
 #define CHUNK_BYTES (4u << 20)
 #define ZERO_BYTES 65536u
-#define SUPPORT_BYTES 1488u   // Ryujinx SupportBuffer (std140): alpha_test, is_bgra[8], viewport_inverse, viewport_size, ...;
+#define SUPPORT_BYTES (1472u + VK_HDR_SUPPORT_FLOATS * sizeof(float))   // Ryujinx SupportBuffer (std140): alpha_test, is_bgra[8], viewport_inverse, viewport_size, ...;
                               // 1408 pcss, 1424 shadow_spread, 1440 pcss_depth and 1456 pcss_scale (translator patches 0010,
                               // 0011, 0017), 1472 HDR (support_fill)
-#define SUP_IN 11             // support_in: viewport size, point size, then pcss_depth and pcss_scale per cascade
+#define SUP_IN 14             // viewport size, point size, PCSS factors per cascade, HDR config version, SSAO scale and radius
 #define NVN_STAGE_VS 0
 #define NVN_STAGE_FS 1
 #define NVN_STAGE_CS 5
@@ -811,6 +811,10 @@ static void cb_done(void *arg) {   // completion thread
     free(r->written), free(r->pools), free(r->chunks), free(r);
 }
 
+void vk_exec_draw_compute_dirty(VkExec *ex) {   // vk_rtao.c dispatched its own pipeline: bind the game's again
+    if (ex->draw) ex->draw->B.pipe[1] = VK_NULL_HANDLE;
+}
+
 // The context's counters into the shared summaries, once per recorded submission or chunk.
 void vk_exec_draw_flush(VkExec *ex) {
     if (!ex->draw) return;
@@ -1264,7 +1268,16 @@ VkImageView vk_exec_target_view(const VkTexImage *img, VkFormat format, VkImageV
                                     .viewType = type, .format = format, .subresourceRange = {aspect, level, 1, base, layers}};
         VkImageViewUsageCreateInfo use = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO,
                                           .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT};
-        if (blocks) ci.pNext = &use;   // not the BC image's sampling and transfer usages
+        if (blocks) {
+            ci.pNext = &use;   // not the BC image's sampling and transfer usages
+        } else if ((img->usage & VK_IMAGE_USAGE_STORAGE_BIT) &&
+                   (format == VK_FORMAT_R8G8B8A8_SRGB || format == VK_FORMAT_B8G8R8A8_SRGB ||
+                    format == VK_FORMAT_A8B8G8R8_SRGB_PACK32)) {
+            // RGBA8 targets get storage usage for the native AO pass (vk_texture.c create_tex), and the view inherits
+            // it; no sRGB format supports storage, so an sRGB view of such an image must leave that usage out.
+            use.usage = img->usage & ~(VkImageUsageFlags)VK_IMAGE_USAGE_STORAGE_BIT;
+            ci.pNext = &use;
+        }
         if (vkCreateImageView(vk_ctx()->device, &ci, NULL, &view) != VK_SUCCESS)
             rt_fatal("vk: render target view (format %d) could not be created", (int)format);
         if (img->gone) {   // dropped since resolve_target (get_view)
@@ -3025,6 +3038,14 @@ static void support_in(const VkExec *ex, float in[SUP_IN]) {
     in[1] = ex->in_pass && ex->has_vp ? ex->vp[0][3] * k : (float)ex->pass_h;
     in[2] = ex->point_size > 0 ? ex->point_size : 1.0f;
     pcss_cascades(ex, in + 3);
+    // Include the HDR settings version in the descriptor signature for live updates.
+    uint32_t hdr_version = vk_hdr_wanted() ? cfg_version() : 0;
+    memcpy(in + 11, &hdr_version, sizeof hdr_version);
+    // The game's SSAO: tagged for the native AO pass, off while RTAO with RTGI composites into the scene colour, else at
+    // its strength (also the fallback when a lighting target cannot take the native pass).
+    in[12] = vk_ao_native_target(ex) ? -1.0f / 255.0f
+             : ex->ao.mode == AO_RTAO && vk_rtgi_active() ? 0.0f : 0.25f * ex->ao.strength;
+    in[13] = ex->ao.mode == AO_SSAO ? ex->ao.radius : 1.0f;
 }
 
 // TOTK_PCSS (percent, 0 = off): the pcss field of the support buffer, which translator patch 0010 reads in every
@@ -3149,7 +3170,7 @@ static const float *shadow_spread_params(void) {
 static void support_fill(uint8_t *b, const float in[SUP_IN]) {
     float w = in[0], h = in[1], point_size = in[2];
     memset(b, 0, SUPPORT_BYTES);
-    float inv[4] = {w > 0 ? 2.0f / w : 0, h > 0 ? 2.0f / h : 0, 0, 0}, size[4] = {w, h, 0, 0};
+    float inv[4] = {w > 0 ? 2.0f / w : 0, h > 0 ? 2.0f / h : 0, 0, 0}, size[4] = {w, h, in[12], in[13]};
     memcpy(b + 144, inv, 16);
     memcpy(b + 160, size, 16);
     const float one = 1.0f;
@@ -3159,9 +3180,9 @@ static void support_fill(uint8_t *b, const float in[SUP_IN]) {
     memcpy(b + 1440, in + 3, 32);   // pcss_depth and pcss_scale (translator patch 0017): soft shadows per cascade
     for (int i = 0; i < 73; i++) memcpy(b + 192 + 16 * i, &one, 4);   // render scale 1: the host renders at guest size
     if (vk_hdr_wanted()) {   // read by the HDR tonemap only (shaders/hdr_tonemap.frag), which declares it past the translator's
-        float hdr[4];
+        float hdr[VK_HDR_SUPPORT_FLOATS];
         vk_hdr_support(hdr);
-        memcpy(b + 1472, hdr, 16);
+        memcpy(b + 1472, hdr, sizeof hdr);
     }
 }
 
@@ -3601,7 +3622,7 @@ static int bind_sig(const VkExec *ex, const VkPipeInfo *info) {
     for (int i = 0; i < ex->nfbl && i < 9; i++) PUT((uintptr_t)ex->fbl_img[i]);
     D->RS.hsup = n;
     if (l->sup) {
-        float in[SUP_IN + 1] = {0};
+        float in[SUP_IN];
         support_in(ex, in);
         for (int i = 0; i < SUP_IN; i += 2) {
             uint64_t a;
@@ -5550,6 +5571,30 @@ static int anv_vs_barrier(void) {
     return on;
 }
 
+// Source-over HUD draws accumulate coverage as a + (1-a)*old. Opaque draws replace it with one.
+// Additive HUD effects use their source opacity as coverage without changing their RGB blend.
+static int hud_alpha_mode(const VkPipeState *s, const GfxShader *fs) {
+    GfxShaderIo io[32];
+    uint32_t outputs = fs ? gfx_shader_outputs(fs, io) : 0;
+    if ((outputs & 3) != 1 || io[0].type != GFX_TYPE_FLOAT || io[0].packed ||
+        (s->chmask.mask & 7) != 7 || s->color.logic_op != NVN_LOGIC_OP_COPY) return 0;
+    const blend_st *b = &s->blend[0];
+    if (!(s->color.blend_en & 1) || (b->eq_rgb == NVN_BLEND_EQUATION_ADD && b->dst_rgb == NVN_BLEND_FUNC_ZERO)) return 1;
+    if (io[0].comps == 4 && b->eq_rgb == NVN_BLEND_EQUATION_ADD && b->dst_rgb == NVN_BLEND_FUNC_ONE_MINUS_SRC_ALPHA &&
+        (b->src_rgb == NVN_BLEND_FUNC_ONE || b->src_rgb == NVN_BLEND_FUNC_SRC_ALPHA)) return 2;
+    if (io[0].comps == 4 && b->eq_rgb == NVN_BLEND_EQUATION_ADD && b->dst_rgb == NVN_BLEND_FUNC_ONE &&
+        (b->src_rgb == NVN_BLEND_FUNC_SRC_ALPHA || b->src_rgb == NVN_BLEND_FUNC_DST_COLOR)) return 2;
+    if (io[0].comps == 4 && b->eq_rgb == NVN_BLEND_EQUATION_ADD && b->dst_rgb == NVN_BLEND_FUNC_SRC_ALPHA &&
+        b->src_rgb == NVN_BLEND_FUNC_ONE) return 3;  // the shader's alpha is the background's transmittance
+    return 0;
+}
+
+static void end_hud_alpha(VkExec *ex) {
+    vk_dlaa_hud_alpha_invalidate();
+    vk_exec_pass_end(ex);
+    vk_exec_pass_begin(ex);
+}
+
 // ---- program objects (ProgObj, TOTK_PROG_OBJ)
 // TOTK_PROG_OBJ (1 default, 0, ab, check): after the previous-draw shader memo (SM) missed, the bound program's
 // object (ProgObj) gives the shaders when one of its last variants was chosen by inputs equal to the bound state's
@@ -5898,7 +5943,19 @@ static int prepare_draw(VkExec *ex, int prim, int32_t count, int restart) {
     }
     if (!vs || (has_fs && !fs)) return 0;
     if (draw_skipped(vs, fs)) return perf_count(PERF_CNT_SHADER_SKIP), 0;   // TOTK_SKIP_VS, TOTK_SKIP_FS
-    if (vk_dlaa_skip_draw(ex, fs)) return 0;   // the game's FXAA off, or its scaling replaced by DLSS (vk_dlaa.c)
+    if (vk_dlaa_skip_draw(ex, fs)) return 0;   // classify the translated shader before selecting its HDR variant
+    const GfxShader *hdr_fs = gfx_shader_hdr_variant(fs);
+    if (hdr_fs && vk_hdr_active()) fs = hdr_fs;
+    int hud_alpha = ex->hud_alpha ? hud_alpha_mode(&ex->pipe, fs) : 0;
+    if (ex->hud_alpha && !hud_alpha) {
+        static int said;
+        if (said++ < 4)
+            rt_log("dlssg: HUD blend cannot be captured (channels %#x, blend %d, source %d, destination %d, equation %d, logic %d, outputs %#x)",
+                   ex->pipe.chmask.mask & 15, ex->pipe.color.blend_en & 1, (int)ex->pipe.blend[0].src_rgb,
+                   (int)ex->pipe.blend[0].dst_rgb, (int)ex->pipe.blend[0].eq_rgb, ex->pipe.color.logic_op,
+                   fs ? gfx_shader_outputs(fs, NULL) : 0);
+        end_hud_alpha(ex);
+    }
     if (ex->pass_merged && merge_guard(ex, vs, fs)) {   // barrier_merge: the full barrier the merged Barrier skipped
         vk_exec_pass_end(ex);
         vk_exec_pass_begin(ex);
@@ -5948,6 +6005,13 @@ static int prepare_draw(VkExec *ex, int prim, int32_t count, int restart) {
         s.depth_minus_w = dmw;
         s.y_flip = 1;
         s.prim_restart = (uint8_t)(restart != 0);
+        if (hud_alpha) {
+            s.hud_alpha = (uint8_t)hud_alpha;
+            s.color_fmt[1] = NVN_FORMAT_R8;
+            s.color.blend_en |= 2;
+            s.blend[1] = (blend_st){1, NVN_BLEND_FUNC_ONE, NVN_BLEND_FUNC_ONE_MINUS_SRC_COLOR, NVN_BLEND_FUNC_ONE,
+                                    NVN_BLEND_FUNC_ZERO, NVN_BLEND_EQUATION_ADD, NVN_BLEND_EQUATION_ADD};
+        }
         if (pg_hit) {   // check
             D->BC.checked++;
             if (memcmp(&s, &D->PM.s, sizeof s)) bi_mismatch(ex, BIM_PIPE, "pipeline memo: state differs from the memo its generation matched");
@@ -6045,6 +6109,12 @@ static int prepare_draw(VkExec *ex, int prim, int32_t count, int restart) {
         rt_log("vk_exec: frame %llu: a draw waited %.1f ms for its pipeline (%s%s): %u vertices, pass %ux%u, %s",
                (unsigned long long)__atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED) + 1, waited / 1e6, why,
                pending ? ", skipped after all" : "", count, ex->pass_w, ex->pass_h, tg);
+    }
+    if (hud_alpha && (pending || !p || !info)) {
+        static int said;
+        if (!pending && !said++) rt_log("dlssg: HUD opacity pipeline could not be built");
+        end_hud_alpha(ex);
+        return prepare_draw(ex, prim, count, restart);
     }
     if (pending) return 0;   // a background worker is building it: the draw is skipped until it is ready
     if (!p || !info) return warn_once(W_PIPELINE, "a graphics pipeline could not be created: draws with it are skipped"), 0;
@@ -6934,6 +7004,29 @@ static void bind_index(VkExec *ex, const void *data, uint64_t bytes, VkIndexType
     ex->recorded++;
 }
 
+static int capture_opaque_draw(VkExec *ex, int prim, uint32_t count, uint32_t instances) {
+    if (!vk_ctx()->rtao_capture && (ex->ao.mode != AO_RTAO || !ex->rtao_geometry)) return 0;
+    // Transform feedback writes every assembled triangle of a strip as three vertices, as for a list, and a restart
+    // index only ends the strip early, so a strip of n vertices needs at most n - 2 triangle slots; slots its
+    // restarts leave unwritten stay cleared and rtao_build.comp drops them (TotK's terrain and cliffs are strips).
+    if (prim == NVN_DRAW_PRIMITIVE_TRIANGLE_STRIP) {
+        count = count >= 3 ? 3 * (count - 2) : 0;
+        prim = NVN_DRAW_PRIMITIVE_TRIANGLES;
+    }
+    if (prim != NVN_DRAW_PRIMITIVE_TRIANGLES) return 0;
+    const VkPipeState *s = &ex->draw->B.st;
+    if (!gfx_shader_captures_position(s->vs) || !s->fs ||
+        !s->ds.dt || !s->ds.dw || s->raster_discard ||
+        s->depth_clamp || s->color.blend_en ||
+        s->poly.mode != NVN_POLYGON_MODE_FILL || s->poly.offset_en || ex->volume_bias)
+        return 0;
+    // A fragment shader that can discard, or the fixed-function alpha test, cuts holes the captured triangles do not
+    // carry (foliage cards, fences, dithered fades): vk_rtao.c keeps those triangles apart as partial occluders.
+    int cutout = gfx_shader_discards_fragments(s->fs) || s->color.alpha_func != NVN_ALPHA_FUNC_ALWAYS;
+    // prepare_draw already applied the game's render condition before we reserve any capture space.
+    return vk_rtao_capture_begin(ex, draw_viewport(ex), count, instances, cutout);
+}
+
 static void op_draw(VkExec *ex, const p_draw *d) {
     VkExecDraw *D = ex->draw;
     D->c0_binst = (uint32_t)d->base_instance;
@@ -6960,7 +7053,9 @@ static void op_draw(VkExec *ex, const p_draw *d) {
         free(ix);
         vkCmdDrawIndexed(ex->cb, n + 1, inst, 0, 0, (uint32_t)d->base_instance);
     } else {
+        int capture = capture_opaque_draw(ex, d->prim, n, inst);
         vkCmdDraw(ex->cb, n, inst, first, (uint32_t)d->base_instance);
+        if (capture) vk_rtao_capture_end(ex);
     }
     ex->recorded++;
 }
@@ -7017,8 +7112,10 @@ static void op_draw_idx(VkExec *ex, const p_draw_idx *d) {
         vk_mem_count(sp.cls, VK_MUSE_IB, bytes);
         VK_MEM_BOUND(sp);
     }
-    vkCmdDrawIndexed(ex->cb, (uint32_t)d->count, d->instances > 0 ? (uint32_t)d->instances : 1, 0, d->base_vertex,
-                     (uint32_t)d->base_instance);
+    uint32_t instances = d->instances > 0 ? (uint32_t)d->instances : 1;
+    int capture = capture_opaque_draw(ex, d->prim, (uint32_t)d->count, instances);
+    vkCmdDrawIndexed(ex->cb, (uint32_t)d->count, instances, 0, d->base_vertex, (uint32_t)d->base_instance);
+    if (capture) vk_rtao_capture_end(ex);
     ex->recorded++;
     if (d->itype != NVN_INDEX_TYPE_UNSIGNED_BYTE) mvobj_draw(ex, d, sp.buffer, sp.offset);
 }

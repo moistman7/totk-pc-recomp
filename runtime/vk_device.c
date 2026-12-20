@@ -13,6 +13,7 @@
 #include "platform/platform.h"
 #include "vk_dlaa.h"
 #include "vk_fg.h"
+#include "vk_dlssg.h"
 #include "vk_ffx.h"
 #include "vk_fsr3.h"
 
@@ -165,8 +166,9 @@ static int create_instance(void) {
                                .enabledExtensionCount = n_ext, .ppEnabledExtensionNames = ext,
                                .enabledLayerCount = validate ? 1 : 0, .ppEnabledLayerNames = layers};
     rdoc_init();
-    VkResult r = vkCreateInstance(&ci, NULL, &g_vk.instance);
+    VkResult r = vk_sl.CreateInstance(&ci, NULL, &g_vk.instance);
     if (r != VK_SUCCESS) { rt_log("vk: vkCreateInstance failed (%d); is a Vulkan 1.3 driver installed?", (int)r); return 0; }
+    vk_dlssg_instance_ready(g_vk.instance);
     g_vk.validation = validate;
     if (validate || ab_want) {
         PFN_vkCreateDebugUtilsMessengerEXT f =
@@ -306,6 +308,8 @@ typedef struct {
     VkPhysicalDeviceShaderFloat8FeaturesEXT f8;          // FSR 4 (vk_ffx.c)
 #endif
     VkPhysicalDeviceAntiLagFeaturesAMD al;
+    VkPhysicalDeviceAccelerationStructureFeaturesKHR accel;
+    VkPhysicalDeviceRayQueryFeaturesKHR ray_query;
 } FeatureChain;
 
 static int create_device(void) {
@@ -403,15 +407,22 @@ static int create_device(void) {
     // Low latency (the reflex setting). on and boost: NVIDIA Reflex (VK_NV_low_latency2, which requires
     // VK_KHR_present_id), as before Anti-Lag came in, so a GPU without Reflex still gets nothing new from them. auto:
     // Reflex, or AMD Anti-Lag 2 (VK_AMD_anti_lag: RADV and AMD's Windows driver) on a GPU without Reflex. Only one of
-    // the two runs. off (the default) enables neither extension.
+    // the two runs. off (the default) enables neither extension on the native path.
+    int stream_reflex = vk_dlssg_wanted();
     const char *rv = cfg_value("TOTK_REFLEX");
-    if (strcmp(rv, "off") != 0 && strcmp(rv, "0") != 0) {
+    int native_reflex = !stream_reflex && strcmp(rv, "off") != 0 && strcmp(rv, "0") != 0;
+    int has_present_id = has_ext(ep, ne, VK_KHR_PRESENT_ID_EXTENSION_NAME);
+    int has_low_latency = has_ext(ep, ne, VK_NV_LOW_LATENCY_2_EXTENSION_NAME);
+    // Streamline adds VK_NV_low_latency2 when it creates the device. Provide its dependency here.
+    if (has_present_id && has_low_latency && (stream_reflex || native_reflex)) {
+        ext[n_ext++] = VK_KHR_PRESENT_ID_EXTENSION_NAME;
+        CHAIN(pid, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR);
+    }
+    if (native_reflex) {
         int want_antilag = !strcmp(rv, "auto");
-        if (has_ext(ep, ne, VK_KHR_PRESENT_ID_EXTENSION_NAME) && has_ext(ep, ne, "VK_NV_low_latency2")) {
+        if (has_present_id && has_low_latency) {
             g_vk.has_nv_reflex = 1;
-            ext[n_ext++] = VK_KHR_PRESENT_ID_EXTENSION_NAME;
-            ext[n_ext++] = "VK_NV_low_latency2";
-            CHAIN(pid, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR);
+            ext[n_ext++] = VK_NV_LOW_LATENCY_2_EXTENSION_NAME;
         } else if (want_antilag && has_ext(ep, ne, VK_AMD_ANTI_LAG_EXTENSION_NAME)) {
             g_vk.has_amd_antilag = 1;
             ext[n_ext++] = VK_AMD_ANTI_LAG_EXTENSION_NAME;
@@ -421,6 +432,19 @@ static int create_device(void) {
         } else {
             rt_log("Reflex: VK_NV_low_latency2 not available");
         }
+    }
+    int rtao_capture = rt_knob("RTAO_CAPTURE", "0");
+    int rtao_scene = cfg_bool("TOTK_RTAO_EXPERIMENTAL");
+    int ray_query_exts = (vk_rtao_probe_requested || rtao_capture || rtao_scene) &&
+        has_ext(ep, ne, VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) &&
+        has_ext(ep, ne, VK_KHR_RAY_QUERY_EXTENSION_NAME) &&
+        has_ext(ep, ne, VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME);
+    if (ray_query_exts) {
+        ext[n_ext++] = VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME;
+        ext[n_ext++] = VK_KHR_RAY_QUERY_EXTENSION_NAME;
+        ext[n_ext++] = VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME;
+        CHAIN(accel, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR);
+        CHAIN(ray_query, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR);
     }
     // Graphics pipeline library: chained last so it can be dropped again when vk_caps_gpl declines it.
     void **gpl_link = NULL;
@@ -465,6 +489,17 @@ static int create_device(void) {
            : !ab_want ? "off (TOTK_ADDR_REPORT=1 turns it on; it slows recording on some drivers)"
                       : "unavailable (no VK_EXT_device_address_binding_report)");
     g_vk.has_buffer_device_address = c->f12.bufferDeviceAddress;
+    g_vk.has_ray_query = ray_query_exts && c->f12.bufferDeviceAddress && c->accel.accelerationStructure && c->ray_query.rayQuery;
+    g_vk.rtao_capture = rtao_capture && g_vk.has_transform_feedback && c->xfb.transformFeedback;
+    g_vk.rtao_scene = rtao_scene && g_vk.has_transform_feedback && c->xfb.transformFeedback && g_vk.has_ray_query;
+    if (ray_query_exts) {
+        c->accel.accelerationStructure = g_vk.has_ray_query;
+        c->accel.accelerationStructureCaptureReplay = VK_FALSE;
+        c->accel.accelerationStructureIndirectBuild = VK_FALSE;
+        c->accel.accelerationStructureHostCommands = VK_FALSE;
+        c->accel.descriptorBindingAccelerationStructureUpdateAfterBind = VK_FALSE;
+        c->ray_query.rayQuery = g_vk.has_ray_query;
+    }
     // VkPresentIdKHR on a present needs the presentId feature, not just the extension
     if (g_vk.has_nv_reflex && !c->pid.presentId) {
         g_vk.has_nv_reflex = 0;
@@ -510,9 +545,10 @@ static int create_device(void) {
     }
     VkDeviceCreateInfo di = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &c->f2, .queueCreateInfoCount = nqi,
                              .pQueueCreateInfos = qi, .enabledExtensionCount = n_ext, .ppEnabledExtensionNames = ext};
-    VkResult r = vkCreateDevice(g_vk.phys, &di, NULL, &g_vk.device);
+    VkResult r = vk_sl.CreateDevice(g_vk.phys, &di, NULL, &g_vk.device);
     free(c);
     if (r != VK_SUCCESS) { rt_log("vk: vkCreateDevice failed (%d)", (int)r); return 0; }
+    vk_dlssg_device_ready(g_vk.phys, g_vk.device);
     vkGetDeviceQueue(g_vk.device, g_vk.gfx_family, 0, &g_vk.gfx_queue);
     if (g_vk.xfer_family != g_vk.gfx_family) vkGetDeviceQueue(g_vk.device, g_vk.xfer_family, 0, &g_vk.xfer_queue);
     else { g_vk.xfer_queue = g_vk.gfx_queue; g_vk.xfer_shared = 1; }
@@ -552,8 +588,11 @@ static long g_errors_total;     // outlives the device so the probe can print it
 
 static void destroy_all(void) {
     gfx_window_release_vk();
-    if (g_vk.device) vkDeviceWaitIdle(g_vk.device);
+    if (g_vk.device) vk_sl.DeviceWaitIdle(g_vk.device);
+    if (g_vk.rtao_scene) vk_rtao_release(&g_vk);
+    if (g_ready) vk_contact_release();
     if (g_vk.device) vk_fg_release();
+    if (g_vk.device) vk_dlssg_shutdown();   // Streamline lets go of its resources before the device goes
     if (g_vk.device) fsr3_release();
     if (g_vk.device) vk_ffx_release();
     if (g_vk.device) vk_astc_release();
@@ -581,9 +620,14 @@ int vk_init(void) {
     vk_memx_init();
     if (!g_ready) {
         memset(&g_vk, 0, sizeof g_vk);
-        if (create_instance() && pick_device() && create_device())
-            g_ready = 1, vk_mem_host_probe(), vk_upload_pools_init(), vk_headroom_start(), vk_dlaa_init(), vk_fg_init();
-        else destroy_all();
+        static int sl_once;
+        if (!sl_once++) vk_dlssg_preinit();   // Streamline before the first Vulkan call (frame_gen = dlssg)
+        if (create_instance() && pick_device() && create_device()) {
+            g_ready = 1;
+            vk_mem_host_probe(), vk_upload_pools_init(), vk_headroom_start(), vk_dlaa_init(), vk_fg_init();
+            vk_contact_prepare();
+            vk_rtao_prepare(&g_vk);
+        } else destroy_all();
     }
     int ok = g_ready;
     plat_mutex_unlock(&g_lock);

@@ -43,6 +43,7 @@ typedef struct {
 
 static VkExec X;
 static int x_ready;
+static int ao_frame_pending = 1;
 static _Thread_local VkExec *x_cur;   // the context this thread records with (vk_exec_inline_begin), NULL outside
 
 // ---- TOTK_TRACE=gfx frame counters
@@ -78,6 +79,7 @@ void vk_exec_frame_written(const tex_t *t) {
 }
 
 void vk_exec_frame_log(const tex_t *p, uint64_t frame) {
+    __atomic_store_n(&ao_frame_pending, 1, __ATOMIC_RELEASE);
     if (!(rt_trace & RT_TRACE_GFX)) return;
     VkExecFrame *f = &vk_exec_frame;
     int hit = 0;
@@ -372,6 +374,8 @@ static void resolve_target(const tex_t *t, const view_t *v, int has_v, int depth
                       layers);
             layers = 1;
         }
+    } else if (img->hdr_fp16) {
+        nvn_fmt = NVN_FORMAT_RGBA16F;
     } else if (!depth_slot && has_v && v->set_format && v->format != t->d.format) {
         if (view_format(t, v, 0, &fmt)) nvn_fmt = v->format;
         else warn_once(W_VIEW_FORMAT, "render target view format %#x of a format %#x texture: texture format used",
@@ -781,12 +785,16 @@ void vk_exec_pass_begin(VkExec *ex) {
         want[nwant] = t->image, wasp[nwant++] = i < 8 ? VK_IMAGE_ASPECT_COLOR_BIT : t->img->aspect;
     }
     barrier_to(ex, want, wasp, nwant);   // passes, clears, copies and dispatches see each other's results
+    if (ex->ao.mode == AO_RTAO) vk_rtao_begin_pass(ex);
     ex->fbl_mask = fbl;
     ex->fb_dirty = 0;
     ex->pass_serial++;
     VkRenderingAttachmentInfo ca[8], da = {0}, sa = {0};
     uint32_t dummies = 0;   // null_attach: empty slots below this get a dummy (the pipelines' colorAttachmentCount)
     VkImageView dummy = VK_NULL_HANDLE;
+    VkImageView hud_alpha = vk_dlaa_hud_alpha(ex);
+    if (hud_alpha != ex->hud_alpha) ex->pipe_gen++;
+    ex->hud_alpha = hud_alpha;
     if (vk_caps.null_attach)
         for (uint32_t i = 0; i < ex->pass_ncolor; i++)
             if (ex->color[i].image) dummies = i + 1;
@@ -816,6 +824,11 @@ void vk_exec_pass_begin(VkExec *ex) {
         if (d->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) da = a;
         if (d->aspect & VK_IMAGE_ASPECT_STENCIL_BIT) sa = a;
     }
+    if (hud_alpha) {
+        ca[1] = (VkRenderingAttachmentInfo){.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+                                           .imageView = hud_alpha, .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+                                           .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
+    }
     // The start mark goes between the barrier and vkCmdBeginRendering, its end right after vkCmdEndRendering
     // (vk_exec_pass_end): outside the pass, and without breaking it.
     VkPassMark *m = ex->mark = vk_pass_mark_begin(ex->cb, VK_MARK_PASS, ex->fence);
@@ -831,7 +844,7 @@ void vk_exec_pass_begin(VkExec *ex) {
         ex->mark_draws0 = ex->fr.draws;
     }
     VkRenderingInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, {ex->pass_w, ex->pass_h}},
-                          .layerCount = ex->pass_layers, .colorAttachmentCount = ex->pass_ncolor,
+                          .layerCount = ex->pass_layers, .colorAttachmentCount = ex->pass_ncolor + (hud_alpha != VK_NULL_HANDLE),
                           .pColorAttachments = ca,
                           .pDepthAttachment = ex->pass_depth ? &da : NULL,
                           .pStencilAttachment = ex->pass_stencil ? &sa : NULL};
@@ -847,6 +860,7 @@ void vk_exec_pass_end(VkExec *ex) {
     vkCmdEndRendering(ex->cb);
     ex->recorded++;
     ex->in_pass = 0;
+    if (ex->rtao_capture) vk_rtao_capture_pass_end(ex);
     if (ex->mark) {
         // frame_add empties the context's counters at the end of a submission: then only the draws since it count
         uint64_t d = ex->fr.draws, d0 = ex->mark_draws0;
@@ -1913,6 +1927,7 @@ void vk_exec_contexts(void (*fn)(VkExec *ex)) {
 }
 
 static int chunked_on(void) {
+    if (vk_ctx()->rtao_capture || vk_ctx()->rtao_scene) return 0;   // RTAO capture and builds run in replay order
     if (SC.workers < 0) {
         SC.workers = cfg_int("TOTK_REPLAY_WORKERS");
         if (SC.workers < 0) SC.workers = 0;
@@ -1936,6 +1951,11 @@ int vk_exec_record(VkCommandBuffer cb, const uint64_t *handles, int n, uint64_t 
     SC.rec_t0 = kern_now_ns();
     vk_exec_drawcut_begin();
     if (!x_ready) state_reset(ex), vk_dump_init(), x_ready = 1;
+    if (__atomic_load_n(&ao_frame_pending, __ATOMIC_RELAXED) &&
+        __atomic_exchange_n(&ao_frame_pending, 0, __ATOMIC_ACQUIRE)) {
+        ex->ao = vk_ao_snapshot();
+        if (vk_ctx()->rtao_scene) vk_rtao_new_frame();
+    }
     const tex_t *keep[9];   // the render targets carry over to this submission (set_rt compares them by pointer)
     memcpy(keep, ex->rt.color, sizeof ex->rt.color);
     keep[8] = ex->rt.depth;
