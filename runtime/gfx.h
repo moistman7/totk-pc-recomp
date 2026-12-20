@@ -96,7 +96,8 @@ const GfxShader *gfx_shader_own(const uint32_t *spirv, uint64_t words, const cha
 // the game's tonemap; gfx_shader.c calls it for every fragment shader entering the cache.
 uint32_t *vk_hdr_shader_variant(const uint32_t *spirv, uint64_t words, uint64_t *variant_words);
 const GfxShader *gfx_shader_hdr_variant(const GfxShader *s);
-void vk_ao_patch_shader(uint32_t **spirv, uint64_t *words);
+int vk_ao_patch_shader(uint32_t **spirv, uint64_t *words);   // 1: the game's SSAO shader, patched
+int gfx_shader_is_game_ssao(const GfxShader *s);
 int vk_rtao_patch_capture_shader(uint32_t **spirv, uint64_t *words);
 int gfx_shader_captures_position(const GfxShader *s);
 int gfx_shader_discards_fragments(const GfxShader *s);

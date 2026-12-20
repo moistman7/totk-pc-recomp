@@ -2288,6 +2288,12 @@ static VkDescriptorBufferInfo ssbo_info(VkExec *ex, int st, const GfxShaderRes *
     return zero_info(max);
 }
 
+// Use the scan's existing program table. A first encounter without a translation keeps game SSAO.
+int vk_exec_scan_ssao(const VkExec *s) {
+    const GfxShader *fs;
+    return s->prog && wt_find(prog_serial(s), NVN_STAGE_FS, &fs) && gfx_shader_is_game_ssao(fs);
+}
+
 int vk_exec_draw_writes(const VkExec *s, int dispatch, uint64_t (*out)[2], int max) {
     if (!s->prog) return 0;
     static const int gfx[] = {NVN_STAGE_VS, NVN_STAGE_FS}, cs[] = {NVN_STAGE_CS};
@@ -3043,7 +3049,7 @@ static void support_in(const VkExec *ex, float in[SUP_IN]) {
     memcpy(in + 11, &hdr_version, sizeof hdr_version);
     // The game's SSAO: tagged for the native AO pass, off while RTAO with RTGI composites into the scene colour, else at
     // its strength (also the fallback when a lighting target cannot take the native pass).
-    in[12] = vk_ao_native_target(ex) ? -1.0f / 255.0f
+    in[12] = ex->ao_native ? -1.0f / 255.0f
              : ex->ao.mode == AO_RTAO && vk_rtgi_active() ? 0.0f : 0.25f * ex->ao.strength;
     in[13] = ex->ao.mode == AO_SSAO ? ex->ao.radius : 1.0f;
 }
@@ -5961,6 +5967,8 @@ static int prepare_draw(VkExec *ex, int prim, int32_t count, int restart) {
         vk_exec_pass_begin(ex);
         ex->fr.barrier_undone++;
     }
+    ex->ao_native = 0;
+    if (gfx_shader_is_game_ssao(fs)) vk_ao_note_draw(ex);
     uint32_t fbl = feedback_prepare(ex, fs);
     uint8_t fb = (uint8_t)((fbl & 0xff ? 1 : 0) | (fbl & 0x100 ? 2 : 0)), dmw = (uint8_t)(nvn_depth_minus_w() != 0);
     // TOTK_BIND_INC: the pipeline memo's state is this draw's when pipe was not written since the memo's state was built
